@@ -113,6 +113,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--lidar-max-points", type=int, default=20000, help="Uniformly stride RTX LiDAR cloud to <= N points per scan (default 20000, 0=unlimited)")
     p.add_argument("--disable-lidar", action="store_true", help="Disable RTX LiDAR sidecar streaming")
     p.add_argument("--disable-cameras", action="store_true", help="Disable UCX camera render products")
+    p.add_argument("--record-dir", default=None, help="Optional directory to record 3rd-person overview camera PNG frames")
     p.add_argument("--headless", action="store_true", help="Run headless")
     args, _ = p.parse_known_args(argv)
     return args
@@ -138,6 +139,77 @@ def _relative_pose(parent_mat: Any, child_mat: Any) -> Tuple[Tuple[float, float,
     # Therefore M_child_in_parent = M_child_world * M_parent_world^-1
     rel = child_mat * parent_mat.GetInverse()
     return _matrix_to_pose(rel)
+
+
+def _write_rgb_png(path: Path, rgb: np.ndarray) -> None:
+    import zlib
+
+    h, w, _ = rgb.shape
+    raw_rows = b"".join(b"\x00" + rgb[y].tobytes() for y in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_rows, 4)) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+class OverviewCameraRecorder:
+    """Optional 3rd-person studio camera recording RTX RGB frames for demo videos."""
+
+    def __init__(self, out_dir: Path, width: int = 960, height: int = 540) -> None:
+        self.out_dir = out_dir
+        self.width = int(width)
+        self.height = int(height)
+        self._annotator = None
+        self._rp = None
+        self._frame_idx = 0
+
+    def bind_stage(self, stage: Any) -> None:
+        import omni.replicator.core as rep
+        from pxr import Gf, UsdGeom
+
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        for old in self.out_dir.glob("overview_*.png"):
+            old.unlink(missing_ok=True)
+        self._frame_idx = 0
+
+        cam_path = "/World/OverviewCamera"
+        cam = UsdGeom.Camera.Define(stage, cam_path)
+        cam.CreateFocalLengthAttr(22.0)
+        cam.CreateClippingRangeAttr(Gf.Vec2f(0.05, 50.0))
+
+        # Position camera diagonally in front-right looking at Tracer Mini + B601-RS + WorkTable
+        eye = Gf.Vec3d(2.05, -1.65, 1.35)
+        target = Gf.Vec3d(0.65, 0.0, 0.38)
+        up = Gf.Vec3d(0.0, 0.0, 1.0)
+        # SetLookAt returns world-to-camera; inverse is camera-to-world transform (USD camera looks along -Z)
+        view = Gf.Matrix4d().SetLookAt(eye, target, up)
+        cam_to_world = view.GetInverse()
+        xf = UsdGeom.Xformable(cam.GetPrim())
+        xf.ClearXformOpOrder()
+        xf.AddTransformOp().Set(cam_to_world)
+
+        self._rp = rep.create.render_product(cam_path, (self.width, self.height))
+        self._annotator = rep.AnnotatorRegistry.get_annotator("rgb")
+        self._annotator.attach([self._rp])
+        logger.info("Attached OverviewCameraRecorder (%dx%d) -> %s", self.width, self.height, self.out_dir)
+
+    def capture(self) -> None:
+        if self._annotator is None:
+            return
+        try:
+            data = self._annotator.get_data()
+            if data is None or getattr(data, "size", 0) == 0:
+                return
+            arr = np.asarray(data)
+            if arr.ndim == 3 and arr.shape[2] >= 3:
+                rgb = np.ascontiguousarray(arr[:, :, :3], dtype=np.uint8)
+                self._frame_idx += 1
+                _write_rgb_png(self.out_dir / f"overview_{self._frame_idx:05d}.png", rgb)
+        except Exception as exc:
+            logger.debug("Overview frame capture skipped: %s", exc)
 
 
 class SidecarPublisher:
@@ -495,6 +567,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         enable_lidar=not args.disable_lidar,
         lidar_max_points=args.lidar_max_points,
     )
+    recorder = OverviewCameraRecorder(Path(args.record_dir)) if args.record_dir else None
     listener = None
     try:
         load_and_init()
@@ -529,7 +602,10 @@ def main(argv: Optional[List[str]] = None) -> None:
                     was_connected = True
                     render_counter = 0
                     logger.info("UCX client connected - starting simulation.")
-                    sidecar.bind_stage(omni.usd.get_context().get_stage())
+                    stage = omni.usd.get_context().get_stage()
+                    sidecar.bind_stage(stage)
+                    if recorder is not None:
+                        recorder.bind_stage(stage)
                     _set_action_graphs_enabled(True)
                     app_utils.play()
             else:
@@ -537,7 +613,10 @@ def main(argv: Optional[List[str]] = None) -> None:
                     was_connected = True
                     render_counter = 0
                     logger.info("UCX client connected - starting simulation.")
-                    sidecar.bind_stage(omni.usd.get_context().get_stage())
+                    stage = omni.usd.get_context().get_stage()
+                    sidecar.bind_stage(stage)
+                    if recorder is not None:
+                        recorder.bind_stage(stage)
                     _set_action_graphs_enabled(True)
                     app_utils.play()
                 try:
@@ -546,6 +625,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                     if render_counter % render_every == 0:
                         RenderingManager.render()
                         sidecar.publish_lidar()
+                        if recorder is not None:
+                            recorder.capture()
                     render_counter += 1
                 except Exception as exc:
                     logger.warning("Simulation step error: %s - resetting stage.", exc)

@@ -25,7 +25,7 @@ else
 fi
 
 REPORT="$WORK_DIR/mission_report.json"
-rm -rf "$WORK_DIR"
+rm -rf "$WORK_DIR/snapshots" "$REPORT"
 mkdir -p "$WORK_DIR"
 
 export PYTHONPATH=""

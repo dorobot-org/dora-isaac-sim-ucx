@@ -64,6 +64,7 @@ def main() -> None:
 
     snap_dir_str = (os.environ.get("DEMO_SNAPSHOT_DIR") or "").strip()
     snap_dir = Path(snap_dir_str) if snap_dir_str else None
+    record_all = (os.environ.get("DEMO_RECORD_FRAMES") or "0").strip() == "1"
 
     node = Node()
     state: Dict[str, Any] = {
@@ -125,6 +126,8 @@ def main() -> None:
                     if snap_dir is not None and not saved_front_init and state["front_frames"] >= 2:
                         write_rgb_png(snap_dir / "front_d415_start.png", rgb)
                         saved_front_init = True
+                    if snap_dir is not None and record_all:
+                        write_rgb_png(snap_dir / "front_seq" / f"front_{state['front_frames']:05d}.png", rgb)
                     emit()
             elif pid == "camera_wrist_rgb":
                 meta = event.get("metadata") or {}
@@ -139,6 +142,8 @@ def main() -> None:
                     if snap_dir is not None and not saved_wrist_init and state["wrist_frames"] >= 2:
                         write_rgb_png(snap_dir / "wrist_d405_start.png", rgb)
                         saved_wrist_init = True
+                    if snap_dir is not None and record_all:
+                        write_rgb_png(snap_dir / "wrist_seq" / f"wrist_{state['wrist_frames']:05d}.png", rgb)
                     emit()
         elif etype in ("STOP", "INPUT_CLOSED"):
             break

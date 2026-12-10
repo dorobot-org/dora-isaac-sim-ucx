@@ -81,6 +81,7 @@ nodes:
     args: perception_monitor.py
     env:
       DEMO_SNAPSHOT_DIR: ../../work_demo/snapshots
+      DEMO_RECORD_FRAMES: "1"
     inputs:
       lidar_cloud: isaac_mobile_manip/lidar_cloud
       imu: isaac_mobile_manip/imu

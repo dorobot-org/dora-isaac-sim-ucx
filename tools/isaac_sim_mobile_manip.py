@@ -177,12 +177,13 @@ class OverviewCameraRecorder:
 
         cam_path = "/World/OverviewCamera"
         cam = UsdGeom.Camera.Define(stage, cam_path)
-        cam.CreateFocalLengthAttr(22.0)
+        cam.CreateFocalLengthAttr(20.0)
         cam.CreateClippingRangeAttr(Gf.Vec2f(0.05, 50.0))
 
-        # Position camera diagonally in front-right looking at Tracer Mini + B601-RS + WorkTable
-        eye = Gf.Vec3d(2.05, -1.65, 1.35)
-        target = Gf.Vec3d(0.65, 0.0, 0.38)
+        # Position camera diagonally in front-right so Tracer Mini approach, B601-RS gripper jaws,
+        # and the WorkTable pick/place zone fill the frame cleanly.
+        eye = Gf.Vec3d(1.65, -1.35, 0.96)
+        target = Gf.Vec3d(0.78, 0.03, 0.42)
         up = Gf.Vec3d(0.0, 0.0, 1.0)
         # SetLookAt returns world-to-camera; inverse is camera-to-world transform (USD camera looks along -Z)
         view = Gf.Matrix4d().SetLookAt(eye, target, up)
@@ -240,18 +241,39 @@ class SidecarPublisher:
         self._static_bytes: Optional[bytes] = None
 
     def bind_stage(self, stage: Any, robot_root: str = "/World/TracerB601") -> None:
-        from isaacsim.core.prims import SingleXFormPrim
-
         self._prims = {}
-        self._xforms: Dict[str, Any] = {}
-        for name in ("base_footprint", "base_link", "laser_frame", "front_d415", "arm_base", "gripper_end", "wrist_d405_link"):
+        self._prim_paths: Dict[str, str] = {}
+        self._rt_stage = None
+        try:
+            import omni.usd
+            import usdrt
+
+            self._rt_stage = usdrt.Usd.Stage.Attach(omni.usd.get_context().get_stage_id())
+        except Exception as exc:
+            logger.debug("usdrt Fabric attach unavailable (%s); falling back to USD stage", exc)
+
+        # IMPORTANT: Do NOT wrap articulation link prims in SingleXFormPrim while physics is live!
+        # SingleXFormPrim.__init__ mutates USD xformOpOrder, which invalidates PhysX articulation
+        # shapes/joints (causing tip links like link6/gripper to detach). Read Fabric matrices strictly
+        # read-only via usdrt instead.
+        for name in (
+            "base_footprint",
+            "base_link",
+            "laser_frame",
+            "front_d415",
+            "arm_base",
+            "link6",
+            "gripper_end",
+            "wrist_d405_link",
+        ):
             prim = _find_prim(stage, robot_root, name)
             if prim is not None:
                 self._prims[name] = prim
-                try:
-                    self._xforms[name] = SingleXFormPrim(prim.GetPath().pathString)
-                except Exception:
-                    pass
+                self._prim_paths[name] = prim.GetPath().pathString
+        cube_prim = stage.GetPrimAtPath("/World/Environment/TargetGreen")
+        if cube_prim is not None and cube_prim.IsValid():
+            self._prims["TargetGreen"] = cube_prim
+            self._prim_paths["TargetGreen"] = "/World/Environment/TargetGreen"
         self._step_count = 0
         self._static_bytes = None
         self._lidar_sensor = None
@@ -269,14 +291,19 @@ class SidecarPublisher:
                     self._lidar_sensor = None
 
     def _live_world_pose(self, name: str) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]]:
-        """Return live PhysX/Fabric world pose ``((x,y,z), (qx,qy,qz,qw))`` for a link."""
-        xf = self._xforms.get(name)
-        if xf is not None:
+        """Return live PhysX/Fabric world pose ``((x,y,z), (qx,qy,qz,qw))`` strictly read-only."""
+        path_str = self._prim_paths.get(name)
+        if self._rt_stage is not None and path_str is not None:
             try:
-                pos, ori_wxyz = xf.get_world_pose()
-                t = (float(pos[0]), float(pos[1]), float(pos[2]))
-                q = (float(ori_wxyz[1]), float(ori_wxyz[2]), float(ori_wxyz[3]), float(ori_wxyz[0]))
-                return t, q
+                import usdrt
+
+                rt_prim = self._rt_stage.GetPrimAtPath(usdrt.Sdf.Path(path_str))
+                if rt_prim and rt_prim.IsValid():
+                    mat_attr = rt_prim.GetAttribute("omni:fabric:worldMatrix")
+                    if mat_attr and mat_attr.IsValid():
+                        m = mat_attr.Get()
+                        if m is not None:
+                            return _matrix_to_pose(m)
             except Exception:
                 pass
         prim = self._prims.get(name)
@@ -358,7 +385,45 @@ class SidecarPublisher:
             self._send_udp(b"TRTH" + json.dumps(truth, separators=(",", ":")).encode("utf-8"))
 
         arm_pose = self._live_world_pose("arm_base")
-        ee_pose = self._live_world_pose("gripper_end")
+        l6_pose = self._live_world_pose("link6")
+        if l6_pose is not None:
+            # Compose live PhysX link6 pose with exact constant link6 -> gripper_end
+            # (xyz=[0, 0, 0.16621], q_xyzw=[sqrt(0.5), 0, sqrt(0.5), 0])
+            t6, q6 = l6_pose
+            x6, y6, z6, w6 = q6
+            # Rotate (0, 0, 0.16621) by q6: z-axis of q6 * 0.16621
+            oz = 0.16621
+            zx6 = 2.0 * (x6 * z6 + w6 * y6)
+            zy6 = 2.0 * (y6 * z6 - w6 * x6)
+            zz6 = 1.0 - 2.0 * (x6 * x6 + y6 * y6)
+            t_ge = (t6[0] + oz * zx6, t6[1] + oz * zy6, t6[2] + oz * zz6)
+            s2 = math.sqrt(0.5)
+            # q_ge = q6 * q_l6_ge, where q_l6_ge = (s2, 0, s2, 0) (xyzw)
+            q_ge = (
+                w6 * s2 + y6 * s2,
+                z6 * s2 - x6 * s2,
+                w6 * s2 - y6 * s2,
+                -x6 * s2 - z6 * s2,
+            )
+            ee_pose: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]] = (t_ge, q_ge)
+        else:
+            ee_pose = self._live_world_pose("gripper_end")
+
+        if "TargetGreen" in self._prims and (self._step_count == 1 or self._step_count % 50 == 0):
+            cube_pose = self._live_world_pose("TargetGreen")
+            if cube_pose is not None:
+                cpos = cube_pose[0]
+                logger.info(
+                    "step=%d TargetGreen=(%.3f, %.3f, %.3f) base_z=%.4f ee=(%.3f, %.3f, %.3f)",
+                    self._step_count,
+                    cpos[0],
+                    cpos[1],
+                    cpos[2],
+                    float(bl_pose[0][2]) if bl_pose is not None else -1.0,
+                    ee_pose[0][0] if ee_pose is not None else -1.0,
+                    ee_pose[0][1] if ee_pose is not None else -1.0,
+                    ee_pose[0][2] if ee_pose is not None else -1.0,
+                )
         if arm_pose is not None and ee_pose is not None:
             t_a, q_a = arm_pose
             t_e, q_e = ee_pose

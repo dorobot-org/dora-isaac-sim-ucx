@@ -71,9 +71,9 @@ nodes:
     args: mission_coordinator.py
     env:
       ISAAC_UCX_TRANSPORT: "mock"
-      DEMO_TARGET_X_M: "0.55"
+      DEMO_TARGET_X_M: "0.64"
       DEMO_REPORT_PATH: ../../work_demo_mock/mission_report.json
-      DEMO_TIMEOUT_S: "30.0"
+      DEMO_TIMEOUT_S: "45.0"
     inputs:
       tick: dora/timer/millis/50
       arm_joint_state: isaac_mobile_manip/arm_joint_state

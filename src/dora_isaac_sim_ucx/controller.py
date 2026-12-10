@@ -447,9 +447,19 @@ class IsaacSimArmBridge:
                 for c, idx in self.map.chain_indices.items():
                     self._ucx_cmd[idx] = self._rest_cmd[c]
 
-        # Gripper command (primary + any symmetric parallel-finger mimic joints)
+        # Gripper command (primary + any symmetric parallel-finger mimic joints).
+        # Per GripperCore's contract, in ``blocked`` state ``command()`` returns the
+        # contact pose (zero error -> zero holding force on a position servo), so keep
+        # a bounded preload toward the commanded target to sustain physical grip friction.
         if self.gripper is not None and self.map.gripper is not None:
-            g_norm = self.gripper.command()
+            g_state = self.gripper.status()
+            if g_state.state == "blocked" and g_state.target is not None:
+                direction = 1.0 if g_state.target > g_state.position else -1.0
+                effort_scale = float(self.gripper.effort) if self.gripper.effort is not None else 1.0
+                effort_scale = max(0.2, min(1.0, effort_scale))
+                g_norm = max(0.0, min(1.0, g_state.position + direction * 0.25 * effort_scale))
+            else:
+                g_norm = self.gripper.command()
             g_val = self.map.gripper.norm_to_rad(g_norm)
             for g_idx in self.map.gripper.all_ucx_indices:
                 self._ucx_cmd[g_idx] = g_val

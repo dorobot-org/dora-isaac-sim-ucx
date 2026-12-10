@@ -17,11 +17,11 @@ fi
 if [[ "$MODE" == "mock" ]]; then
   FLOW="examples/tracer_b601_pick_demo/dataflow_mock.yml"
   WORK_DIR="work_demo_mock"
-  TIMEOUT_S=35
+  TIMEOUT_S=50
 else
   FLOW="examples/tracer_b601_pick_demo/dataflow.yml"
   WORK_DIR="work_demo"
-  TIMEOUT_S=55
+  TIMEOUT_S=75
 fi
 
 REPORT="$WORK_DIR/mission_report.json"

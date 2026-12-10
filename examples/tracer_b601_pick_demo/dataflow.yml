@@ -19,7 +19,7 @@ nodes:
       ISAAC_UCX_PORT: "50008"
       ISAAC_SIDECAR_PORT: "50009"
       ISAAC_CONNECT_TIMEOUT_S: "30.0"
-      ISAAC_CONNECT_SETTLE_S: "3.5"
+      ISAAC_CONNECT_SETTLE_S: "1.5"
       ISAAC_GRAVITY_TRIM_KI: "0.0"
       ISAAC_PUBLISH_CAMERA: "1"
       ISAAC_PUBLISH_CLOCK: "1"
@@ -94,9 +94,9 @@ nodes:
     path: python
     args: mission_coordinator.py
     env:
-      DEMO_TARGET_X_M: "0.55"
+      DEMO_TARGET_X_M: "0.64"
       DEMO_REPORT_PATH: ../../work_demo/mission_report.json
-      DEMO_TIMEOUT_S: "45.0"
+      DEMO_TIMEOUT_S: "65.0"
     inputs:
       tick: dora/timer/millis/50
       arm_joint_state: isaac_mobile_manip/arm_joint_state

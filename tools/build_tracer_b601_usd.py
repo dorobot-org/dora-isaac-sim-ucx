@@ -32,8 +32,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _create_box(stage, path: str, size_xyz, pos_xyz, color_rgb, *, collision: bool = True):
-    from pxr import Gf, UsdGeom, UsdPhysics
+def _create_box(
+    stage,
+    path: str,
+    size_xyz,
+    pos_xyz,
+    color_rgb,
+    *,
+    collision: bool = True,
+    dynamic_mass: float | None = None,
+    physics_material=None,
+):
+    from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics, UsdShade
 
     cube = UsdGeom.Cube.Define(stage, path)
     cube.CreateSizeAttr(1.0)
@@ -41,100 +51,243 @@ def _create_box(stage, path: str, size_xyz, pos_xyz, color_rgb, *, collision: bo
     xf.SetTranslate(Gf.Vec3d(*pos_xyz))
     xf.SetScale(Gf.Vec3f(*size_xyz))
     cube.CreateDisplayColorAttr([Gf.Vec3f(*color_rgb)])
+    prim = cube.GetPrim()
     if collision:
-        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+        UsdPhysics.CollisionAPI.Apply(prim)
+    if dynamic_mass is not None:
+        UsdPhysics.RigidBodyAPI.Apply(prim)
+        mass_api = UsdPhysics.MassAPI.Apply(prim)
+        mass_api.CreateMassAttr(float(dynamic_mass))
+        rb_physx = PhysxSchema.PhysxRigidBodyAPI.Apply(prim)
+        rb_physx.CreateLinearDampingAttr(0.25)
+        rb_physx.CreateAngularDampingAttr(0.5)
+        rb_physx.CreateSolverPositionIterationCountAttr(16)
+        rb_physx.CreateSolverVelocityIterationCountAttr(4)
+    if physics_material is not None:
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+            physics_material, UsdShade.Tokens.strongerThanDescendants, "physics"
+        )
     return cube
 
 
-def _build_room_environment(stage) -> None:
+def _make_physics_material(
+    stage,
+    path: str,
+    *,
+    static_friction: float,
+    dynamic_friction: float,
+    restitution: float = 0.0,
+    friction_combine: str = "average",
+    restitution_combine: str = "min",
+):
+    from pxr import PhysxSchema, UsdPhysics, UsdShade
+
+    mat = UsdShade.Material.Define(stage, path)
+    pmat = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
+    pmat.CreateStaticFrictionAttr(float(static_friction))
+    pmat.CreateDynamicFrictionAttr(float(dynamic_friction))
+    pmat.CreateRestitutionAttr(float(restitution))
+    px = PhysxSchema.PhysxMaterialAPI.Apply(mat.GetPrim())
+    px.CreateFrictionCombineModeAttr(friction_combine)
+    px.CreateRestitutionCombineModeAttr(restitution_combine)
+    return mat
+
+
+def _build_room_environment(stage) -> dict:
     from pxr import Gf, PhysxSchema, UsdGeom, UsdLux, UsdPhysics
 
     UsdGeom.Xform.Define(stage, "/World/Environment")
 
-    # Lighting (bright indoor studio lighting so D415 and D405 render crisp RGB)
+    # Lighting (bright indoor studio lighting so D415, D405, and Overview render crisp RGB)
     dome = UsdLux.DomeLight.Define(stage, "/World/Environment/DomeLight")
-    dome.CreateIntensityAttr(650.0)
+    dome.CreateIntensityAttr(700.0)
     sun = UsdLux.DistantLight.Define(stage, "/World/Environment/KeyLight")
-    sun.CreateIntensityAttr(1500.0)
-    UsdGeom.XformCommonAPI(sun).SetRotate(Gf.Vec3f(-45.0, 25.0, 0.0))
+    sun.CreateIntensityAttr(1600.0)
+    UsdGeom.XformCommonAPI(sun).SetRotate(Gf.Vec3f(-48.0, 28.0, 0.0))
 
-    # Physics scene (200 Hz)
+    # Physics scene (200 Hz, stabilized zero-bounce contact solver)
     scene = UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
     scene.CreateGravityDirectionAttr(Gf.Vec3f(0.0, 0.0, -1.0))
     scene.CreateGravityMagnitudeAttr(9.81)
     physx_scene = PhysxSchema.PhysxSceneAPI.Apply(scene.GetPrim())
     physx_scene.CreateTimeStepsPerSecondAttr(200)
+    physx_scene.CreateEnableStabilizationAttr(True)
+    physx_scene.CreateBounceThresholdAttr(10.0)
 
-    # Ground slab (14m x 12m, top surface at z = 0.0)
-    _create_box(stage, "/World/Environment/Floor", (14.0, 12.0, 0.10), (0.0, 0.0, -0.05), (0.55, 0.56, 0.58))
+    floor_mat = _make_physics_material(
+        stage,
+        "/World/Environment/FloorMaterial",
+        static_friction=1.2,
+        dynamic_friction=1.0,
+        restitution=0.0,
+        friction_combine="average",
+        restitution_combine="min",
+    )
+    grip_mat = _make_physics_material(
+        stage,
+        "/World/Environment/GripMaterial",
+        static_friction=2.2,
+        dynamic_friction=2.0,
+        restitution=0.0,
+        friction_combine="max",
+        restitution_combine="min",
+    )
+
+    # Thick ground slab (14m x 12m x 0.50m, top surface at exact z = 0.0)
+    _create_box(
+        stage,
+        "/World/Environment/Floor",
+        (14.0, 12.0, 0.50),
+        (0.0, 0.0, -0.25),
+        (0.42, 0.44, 0.47),
+        physics_material=floor_mat,
+    )
 
     # 4 perimeter room walls (12m x 10m interior, 3.0m tall) for 360-deg RTX LiDAR returns
-    wall_c = (0.78, 0.77, 0.74)
+    wall_c = (0.76, 0.77, 0.79)
     _create_box(stage, "/World/Environment/WallNorth", (12.4, 0.2, 3.0), (0.0, 5.1, 1.5), wall_c)
     _create_box(stage, "/World/Environment/WallSouth", (12.4, 0.2, 3.0), (0.0, -5.1, 1.5), wall_c)
     _create_box(stage, "/World/Environment/WallEast", (0.2, 10.0, 3.0), (6.1, 0.0, 1.5), wall_c)
     _create_box(stage, "/World/Environment/WallWest", (0.2, 10.0, 3.0), (-6.1, 0.0, 1.5), wall_c)
 
     # Navigation obstacles (pillars / crates visible to LiDAR + front D415)
-    _create_box(stage, "/World/Environment/ObstacleCrateA", (0.8, 0.8, 1.2), (2.8, 1.8, 0.6), (0.62, 0.45, 0.28))
-    _create_box(stage, "/World/Environment/ObstacleCrateB", (0.7, 1.2, 1.4), (-2.4, -1.6, 0.7), (0.32, 0.48, 0.62))
-    _create_box(stage, "/World/Environment/ObstaclePillarC", (0.5, 0.5, 2.0), (3.2, -2.2, 1.0), (0.50, 0.52, 0.55))
+    _create_box(stage, "/World/Environment/ObstacleCrateA", (0.8, 0.8, 1.2), (2.8, 1.8, 0.6), (0.56, 0.40, 0.24))
+    _create_box(stage, "/World/Environment/ObstacleCrateB", (0.7, 1.2, 1.4), (-2.4, -1.6, 0.7), (0.28, 0.42, 0.56))
+    _create_box(stage, "/World/Environment/ObstaclePillarC", (0.5, 0.5, 2.0), (3.2, -2.2, 1.0), (0.48, 0.50, 0.54))
 
-    # Pick-and-place tabletop in front of robot (x=1.4m, y=0.0m, height=0.45m) with colored cubes
-    _create_box(stage, "/World/Environment/WorkTable", (0.65, 1.1, 0.45), (1.45, 0.0, 0.225), (0.70, 0.62, 0.52))
-    _create_box(stage, "/World/Environment/TargetRed", (0.06, 0.06, 0.06), (1.30, -0.15, 0.48), (0.85, 0.15, 0.15))
-    _create_box(stage, "/World/Environment/TargetGreen", (0.06, 0.06, 0.06), (1.30, 0.00, 0.48), (0.15, 0.78, 0.22))
-    _create_box(stage, "/World/Environment/TargetBlue", (0.06, 0.06, 0.06), (1.30, 0.15, 0.48), (0.15, 0.35, 0.88))
+    # Realistic 4-legged dark-slate workbench in front of robot (top surface at exact z = 0.450 m)
+    UsdGeom.Xform.Define(stage, "/World/Environment/WorkTable")
+    _create_box(
+        stage,
+        "/World/Environment/WorkTable/TableTop",
+        (0.65, 1.10, 0.04),
+        (1.45, 0.0, 0.43),
+        (0.24, 0.26, 0.30),
+        physics_material=floor_mat,
+    )
+    leg_c = (0.14, 0.15, 0.18)
+    for tag, lx, ly in (
+        ("LegFL", 1.16, -0.50),
+        ("LegFR", 1.16, 0.50),
+        ("LegRL", 1.74, -0.50),
+        ("LegRR", 1.74, 0.50),
+    ):
+        _create_box(stage, f"/World/Environment/WorkTable/{tag}", (0.045, 0.045, 0.41), (lx, ly, 0.205), leg_c)
+
+    # Subtle visual drop-zone mat on tabletop showing target place location (1.24, +0.22)
+    _create_box(
+        stage,
+        "/World/Environment/WorkTable/PlaceZonePad",
+        (0.11, 0.11, 0.002),
+        (1.24, 0.22, 0.4505),
+        (0.14, 0.34, 0.24),
+        collision=False,
+    )
+
+    # Dynamic rigid-body graspable 4.8 cm cubes resting flush on tabletop (z = 0.450 + 0.024 = 0.474 m)
+    _create_box(
+        stage,
+        "/World/Environment/TargetRed",
+        (0.048, 0.048, 0.048),
+        (1.34, -0.26, 0.474),
+        (0.86, 0.16, 0.16),
+        dynamic_mass=0.06,
+        physics_material=grip_mat,
+    )
+    _create_box(
+        stage,
+        "/World/Environment/TargetGreen",
+        (0.048, 0.048, 0.048),
+        (1.26, 0.00, 0.474),
+        (0.14, 0.80, 0.24),
+        dynamic_mass=0.06,
+        physics_material=grip_mat,
+    )
+    _create_box(
+        stage,
+        "/World/Environment/TargetBlue",
+        (0.048, 0.048, 0.048),
+        (1.34, 0.38, 0.474),
+        (0.16, 0.38, 0.88),
+        dynamic_mass=0.06,
+        physics_material=grip_mat,
+    )
+
+    return {"floor_mat": floor_mat, "grip_mat": grip_mat}
 
 
-def _configure_drives_and_materials(stage, robot_root: str) -> None:
-    from pxr import UsdPhysics, UsdShade
+def _configure_drives_and_materials(stage, robot_root: str, env_mats: dict) -> None:
+    from pxr import PhysxSchema, UsdPhysics, UsdShade
 
     wheel_joints = {"fl_wheel_joint", "fr_wheel_joint", "rl_wheel_joint", "rr_wheel_joint"}
+    wheel_links = {"fl_wheel_link", "fr_wheel_link", "rl_wheel_link", "rr_wheel_link", "base_link"}
+    finger_links = {"gripper_left", "gripper_right"}
     arm_base_joints = {"joint1", "joint2", "joint3"}
     arm_wrist_joints = {"joint4", "joint5", "joint6"}
     gripper_joints = {"gripper_joint1", "gripper_joint2"}
 
-    # High-friction physics material for Tracer Mini tires
-    mat_path = f"{robot_root}/WheelMaterial"
-    mat = UsdShade.Material.Define(stage, mat_path)
-    pmat = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
-    pmat.CreateStaticFrictionAttr(1.2)
-    pmat.CreateDynamicFrictionAttr(1.0)
-    pmat.CreateRestitutionAttr(0.0)
+    # Zero-restitution high-friction physics material for Tracer Mini tires
+    wheel_mat = _make_physics_material(
+        stage,
+        f"{robot_root}/WheelMaterial",
+        static_friction=1.2,
+        dynamic_friction=1.0,
+        restitution=0.0,
+        friction_combine="average",
+        restitution_combine="min",
+    )
+    grip_mat = env_mats["grip_mat"]
 
     for prim in stage.Traverse():
         path = prim.GetPath().pathString
         if not path.startswith(robot_root):
             continue
         name = prim.GetName()
+        if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
+            px_art = PhysxSchema.PhysxArticulationAPI.Apply(prim)
+            px_art.CreateSolverPositionIterationCountAttr(32)
+            px_art.CreateSolverVelocityIterationCountAttr(4)
+            px_art.CreateEnabledSelfCollisionsAttr(False)
+        if name in wheel_links:
+            UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+                wheel_mat, UsdShade.Tokens.strongerThanDescendants, "physics"
+            )
+        elif name in finger_links:
+            UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+                grip_mat, UsdShade.Tokens.strongerThanDescendants, "physics"
+            )
         if name in wheel_joints:
             drive = UsdPhysics.DriveAPI.Apply(prim, "angular")
             drive.CreateTypeAttr("force")
+            # USD angular DriveAPI units are N*m/deg & N*m*s/deg (0.35 = 20 N*m*s/rad):
+            # critically damped on 2 kg wheels without TGS solver chatter or bouncing.
             drive.CreateStiffnessAttr(0.0)
-            drive.CreateDampingAttr(40.0)
-            drive.CreateMaxForceAttr(200.0)
+            drive.CreateDampingAttr(0.35)
+            drive.CreateMaxForceAttr(75.0)
         elif name in arm_base_joints:
             drive = UsdPhysics.DriveAPI.Apply(prim, "angular")
             drive.CreateTypeAttr("force")
-            # USD angular DriveAPI stiffness is in N*m/deg (120 N*m/deg = 6875 N*m/rad):
-            # <0.001 rad gravity sag, fast crisp braking, zero high-frequency ringing at 200 Hz.
+            # 120 N*m/deg = 6875 N*m/rad, 6.0 N*m*s/deg = 344 N*m*s/rad:
+            # <0.001 rad gravity sag, crisp IK accuracy, zero ringing at 200 Hz.
             drive.CreateStiffnessAttr(120.0)
             drive.CreateDampingAttr(6.0)
             drive.CreateMaxForceAttr(150.0)
         elif name in arm_wrist_joints:
             drive = UsdPhysics.DriveAPI.Apply(prim, "angular")
             drive.CreateTypeAttr("force")
-            # Lighter wrist links (0.03-0.66 kg) stay critically damped and ringing-free at 40/2.5.
-            drive.CreateStiffnessAttr(40.0)
-            drive.CreateDampingAttr(2.5)
-            drive.CreateMaxForceAttr(60.0)
+            # 30 N*m/deg = 1719 N*m/rad, 1.6 N*m*s/deg = 91.7 N*m*s/rad:
+            # crisp wrist tracking with zero ringing.
+            drive.CreateStiffnessAttr(30.0)
+            drive.CreateDampingAttr(1.6)
+            drive.CreateMaxForceAttr(55.0)
         elif name in gripper_joints:
             drive = UsdPhysics.DriveAPI.Apply(prim, "linear")
             drive.CreateTypeAttr("force")
-            drive.CreateStiffnessAttr(2000.0)
-            drive.CreateDampingAttr(80.0)
-            drive.CreateMaxForceAttr(100.0)
+            # Critically damped on 0.12 kg fingers at 200 Hz (damping*dt/m = 0.91 << 2.0)
+            # with strong 50 N max pinch force for slip-free grasping of dynamic cubes.
+            drive.CreateStiffnessAttr(400.0)
+            drive.CreateDampingAttr(22.0)
+            drive.CreateMaxForceAttr(50.0)
 
 
 def _find_prim_by_name(stage, root_prefix: str, target_name: str) -> str | None:
@@ -153,12 +306,31 @@ def _attach_sensors_and_ucx_graph(stage, robot_root: str) -> dict:
     base_link_path = _find_prim_by_name(stage, robot_root, "base_link")
     laser_frame_path = _find_prim_by_name(stage, robot_root, "laser_frame")
     d415_path = _find_prim_by_name(stage, robot_root, "front_d415")
-    d405_path = _find_prim_by_name(stage, robot_root, "wrist_d405_link")
-    if not all([base_link_path, laser_frame_path, d415_path, d405_path]):
+    link6_path = _find_prim_by_name(stage, robot_root, "link6")
+    if not all([base_link_path, laser_frame_path, d415_path, link6_path]):
         raise RuntimeError(
             f"Missing expected links under {robot_root}: "
-            f"base={base_link_path}, laser={laser_frame_path}, d415={d415_path}, d405={d405_path}"
+            f"base={base_link_path}, laser={laser_frame_path}, d415={d415_path}, link6={link6_path}"
         )
+
+    # Pure kinematic Xforms rigidly childed under link6 (no extra PhysX fixed joint):
+    #   link6 -> gripper_end (xyz=[0, 0, 0.16621], rpy=[pi, -pi/2, 0])
+    #   gripper_end -> wrist_d405_link (xyz=[-0.10, 0.0, 0.05], rpy=[0, +22 deg, 0])
+    ge_path = f"{link6_path}/gripper_end"
+    ge_xf = UsdGeom.Xform.Define(stage, ge_path)
+    ge_xformable = UsdGeom.Xformable(ge_xf.GetPrim())
+    ge_xformable.ClearXformOpOrder()
+    ge_xformable.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.16621))
+    s2 = math.sqrt(0.5)
+    ge_xformable.AddOrientOp().Set(Gf.Quatf(0.0, s2, 0.0, s2))
+
+    d405_path = f"{ge_path}/wrist_d405_link"
+    d405_xf = UsdGeom.Xform.Define(stage, d405_path)
+    d405_xformable = UsdGeom.Xformable(d405_xf.GetPrim())
+    d405_xformable.ClearXformOpOrder()
+    d405_xformable.AddTranslateOp().Set(Gf.Vec3d(-0.10, 0.0, 0.05))
+    half_pitch = math.radians(22.0) * 0.5
+    d405_xformable.AddOrientOp().Set(Gf.Quatf(math.cos(half_pitch), 0.0, math.sin(half_pitch), 0.0))
 
     # Locate the articulation root prim for IsaacReadJointState / IsaacArticulationController
     from pxr import UsdPhysics
@@ -175,18 +347,25 @@ def _attach_sensors_and_ucx_graph(stage, robot_root: str) -> dict:
     # Verify: q * (0,0,-1) * q^-1 = (+1,0,0), q * (0,1,0) * q^-1 = (0,0,+1)
     q_cam = Gf.Quatf(0.5, 0.5, -0.5, -0.5)
 
-    def add_camera(parent_path: str, cam_name: str, focal_mm: float = 18.0) -> str:
+    def add_camera(
+        parent_path: str,
+        cam_name: str,
+        focal_mm: float = 18.0,
+        offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> str:
         cpath = f"{parent_path}/{cam_name}"
         cam = UsdGeom.Camera.Define(stage, cpath)
         cam.CreateFocalLengthAttr(focal_mm)
-        cam.CreateClippingRangeAttr(Gf.Vec2f(0.05, 50.0))
+        cam.CreateClippingRangeAttr(Gf.Vec2f(0.02, 50.0))
         xform = UsdGeom.Xformable(cam.GetPrim())
         xform.ClearXformOpOrder()
+        if offset_xyz != (0.0, 0.0, 0.0):
+            xform.AddTranslateOp().Set(Gf.Vec3d(*offset_xyz))
         xform.AddOrientOp().Set(q_cam)
         return cpath
 
-    front_cam_path = add_camera(d415_path, "front_d415_camera", focal_mm=18.0)
-    wrist_cam_path = add_camera(d405_path, "wrist_d405_camera", focal_mm=15.0)
+    front_cam_path = add_camera(d415_path, "front_d415_camera", focal_mm=18.0, offset_xyz=(0.015, 0.0, 0.0))
+    wrist_cam_path = add_camera(d405_path, "wrist_d405_camera", focal_mm=15.0, offset_xyz=(0.016, 0.0, 0.0))
 
     # RTX LiDAR under laser_frame (16-ring 360-deg 10 Hz generic rotary lidar)
     lidar_path = f"{laser_frame_path}/rtx_lidar"
@@ -354,6 +533,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     sys.argv = saved_argv
 
+    exit_code = 0
     try:
         import omni.usd
         from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
@@ -388,17 +568,17 @@ def main(argv: list[str] | None = None) -> None:
         stage.SetStartTimeCode(0)
         stage.SetEndTimeCode(1000000)
 
-        _build_room_environment(stage)
+        env_mats = _build_room_environment(stage)
 
         robot_root = "/World/TracerB601"
         robot_prim = UsdGeom.Xform.Define(stage, robot_root).GetPrim()
         rel_ref = Path(imported_usd).resolve().relative_to(out_path.parent.resolve())
         robot_prim.GetReferences().AddReference(f"./{rel_ref.as_posix()}")
-        # Lift robot slightly so wheel bottoms rest cleanly on z=0
-        UsdGeom.XformCommonAPI(robot_prim).SetTranslate(Gf.Vec3d(0.0, 0.0, 0.005))
+        # Wheel bottoms sit at exact z = 0.000 (zero drop bounce on start)
+        UsdGeom.XformCommonAPI(robot_prim).SetTranslate(Gf.Vec3d(0.0, 0.0, 0.0))
         print(f"Referenced robot at prim: {robot_root} (ref ./{rel_ref.as_posix()})", flush=True)
 
-        _configure_drives_and_materials(stage, robot_root)
+        _configure_drives_and_materials(stage, robot_root, env_mats)
         meta = _attach_sensors_and_ucx_graph(stage, robot_root)
 
         # Save stage BEFORE stepping so initial poses stay clean
@@ -427,8 +607,16 @@ def main(argv: list[str] | None = None) -> None:
         meta_path = out_path.with_suffix(".meta.json")
         meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote scene metadata: {meta_path}", flush=True)
+    except Exception:
+        import traceback
+
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
+        exit_code = 1
     finally:
         sim_app.close()
+        if exit_code != 0:
+            sys.exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -201,3 +201,34 @@ def test_ucx_disconnect_fails_closed_and_exits():
         assert statuses[-1].estop is not None
     finally:
         node.close()
+
+
+def test_gripper_sustains_preload_when_blocked():
+    """When GripperCore reports ``blocked`` on a grasped object, keep pressing toward target."""
+    clk = FakeClock()
+    node, _outputs = _make_node(clk)
+    try:
+        assert node.handle({"type": "INPUT", "id": "tick"})
+        bridge = node.bridge
+        assert bridge.gripper is not None and bridge.map.gripper is not None
+        g_idx = bridge.map.gripper.ucx_index
+
+        # Start from wide-open (0.9), then command close (0.0) while pinning the measured
+        # jaw position at 0.55 (simulating a rigid cube physically stopping the jaws).
+        bridge.gripper.on_measure(0.9, clk.t)
+        cmd = EndEffectorCommand(id="grasp-cube", position=0.0, effort=1.0)
+        assert node.handle({"type": "INPUT", "id": "end_effector", "value": encode(cmd)})
+        for _ in range(30):
+            clk.advance(0.02)
+            bridge.gripper.on_measure(0.55, clk.t)
+        assert bridge.gripper.status().state == "blocked"
+
+        # Verify _apply_command commands preload past contact (< 0.55 norm), not zero-force hold
+        contact_rad = bridge.map.gripper.norm_to_rad(0.55)
+        sample = bridge.transport.latest_sample()
+        assert sample is not None
+        q_cur, _ = bridge._extract_chains(sample)
+        bridge._apply_command(q_cur, bridge._v_still, clk.t, 0.02, sample=sample)
+        assert bridge._ucx_cmd[g_idx] < contact_rad - 1e-3
+    finally:
+        node.close()

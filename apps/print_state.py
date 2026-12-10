@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Reference arm package app: print the first ``arm_joint_state`` as one line, then exit.
 
 Input: ``arm_joint_state`` (the adapter's, per docs/ARM_CONTROLLER_CONTRACT.md). Sends nothing, so it fits a

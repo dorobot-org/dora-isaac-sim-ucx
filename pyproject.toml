@@ -18,7 +18,8 @@ dependencies = [
 
 [project.optional-dependencies]
 ucx = ["ucxx-cu13>=0.48.0"]
-dev = ["pytest>=8.0", "jsonschema>=4.0"]
+demo = ["scipy>=1.10"]
+dev = ["pytest>=8.0", "jsonschema>=4.0", "scipy>=1.10"]
 
 [project.scripts]
 dora-isaac-sim-ucx = "dora_isaac_sim_ucx.node:main"

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Go to every named pose of the arm description through MoveGroup, in the description's order, then back to home.
 
 Prints one line per step, ``[named_poses] step <n> <pose>: ok, error <e> rad``, where ``e`` is the largest joint

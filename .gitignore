@@ -5,11 +5,11 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+uv.lock
 work/
-work_demo*/
+work_*/
 out/
 conformance/
 flows/
-docs/superpowers/
 .isaac-sim-cache/
 scenes/generated/

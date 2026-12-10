@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Arm description of the SO-101 (arm description format 1.0). The joint origins, axes and the tool offset follow
 # sim/so101.xml: each joint's origin is the pose of its MuJoCo body in the parent body, so the description's link
 # frames are the model's body frames; tests/test_fk.py checks that the two agree (README.md lists what was changed).

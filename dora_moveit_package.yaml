@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# Dora MoveIt package manifest 1.2 for NVIDIA Isaac Sim 6.2+ over UCX (SO-101).
+manifest_version: "1.2"
+package: dora-isaac-sim-ucx
+requires:
+  arm_description: ">=1.0,<2"
+  port_types: ">=2.0,<3"
+  arm_controller_contract: ">=1.2,<2"
+provides:
+  arms:
+    so101: arms/so101.arm.yaml
+  adapters:
+    so101_isaac_fake:
+      arm: so101
+      kind: fake
+      mode: setpoint
+      module: dora_isaac_sim_ucx.node
+      end_effector:
+        kind: gripper
+      env:
+        ISAAC_UCX_TRANSPORT: "mock"
+        ISAAC_JOINT_MAP: "@PKG@/scenes/so101_joint_map.yaml"
+        ISAAC_END_EFFECTOR: "gripper"
+        ISAAC_INITIAL_POSE: "home"
+      inputs:
+        tick: dora/timer/millis/20
+    so101_isaac_sim:
+      arm: so101
+      kind: sim
+      mode: setpoint
+      module: dora_isaac_sim_ucx.node
+      model: scenes/so101_ucx_robot_only.usda
+      end_effector:
+        kind: gripper
+      env:
+        ISAAC_UCX_TRANSPORT: "ucx"
+        ISAAC_UCX_HOST: "127.0.0.1"
+        ISAAC_UCX_PORT: "50008"
+        ISAAC_JOINT_MAP: "@PKG@/scenes/so101_joint_map.yaml"
+        ISAAC_END_EFFECTOR: "gripper"
+        ISAAC_CONNECT_TIMEOUT_S: "30.0"
+        ISAAC_CONNECT_SETTLE_S: "2.5"
+        ISAAC_GRAVITY_TRIM_KI: "3.0"
+        ISAAC_GRAVITY_TRIM_MAX: "0.05"
+        ISAAC_PUBLISH_CAMERA: "0"
+        ISAAC_PUBLISH_CLOCK: "0"
+      inputs:
+        tick: dora/timer/millis/20
+      outputs:
+        - camera_rgb
+        - sim_clock
+  apps:
+    print_state:
+      path: apps/print_state.py
+    named_poses:
+      path: apps/named_poses.py
+      uses: [move_group]
+      vars:
+        APP_ARRIVAL_TOLERANCE:
+          default: ""
+  fragments: {}
+  flows:
+    so101_isaac_fake:
+      adapter: so101_isaac_fake
+      app: named_poses
+    so101_isaac_sim:
+      adapter: so101_isaac_sim
+      app: named_poses

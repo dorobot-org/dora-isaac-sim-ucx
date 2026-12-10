@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: openrobot.dev/v1alpha1
+kind: RobotPack
+
+metadata:
+  name: so101-isaac-sim
+  version: 0.1.0
+
+# SO-101 5-DOF arm + gripper running in NVIDIA Isaac Sim 6.2+ over UCX,
+# bridged into dora-moveit (arm_controller_contract 1.2 / arm-exec/2) by
+# dora-isaac-sim-ucx. Zero changes to arp-sdk or robot-gateway are required.
+robot:
+  vendor: the-robot-studio
+  model: so101-isaac-sim
+  embodiment: arm
+
+safetyPrimitives:
+  - name: estop
+    verb: robot.estop
+  - name: heartbeat
+    verb: robot.heartbeat
+  - name: release-control
+    verb: robot.release_control
+
+provides:
+  capabilities:
+    - id: robot.arm.move-named
+      version: 1.0.0
+      operations:
+        start:
+          protocol: arm-exec/2
+          verb: arm.move_named
+          safetyTier: safe_motion
+        cancel:
+          protocol: arm-exec/2
+          verb: arm.cancel
+          safetyTier: safe_motion
+    - id: robot.arm.move-joints
+      version: 1.0.0
+      operations:
+        start:
+          protocol: arm-exec/2
+          verb: arm.move_joints
+          safetyTier: safe_motion
+        cancel:
+          protocol: arm-exec/2
+          verb: arm.cancel
+          safetyTier: safe_motion
+    - id: robot.gripper.command
+      version: 1.0.0
+      operations:
+        start:
+          protocol: arm-exec/2
+          verb: gripper.command
+          safetyTier: safe_motion
+    - id: robot.state.snapshot
+      version: 1.0.0
+      operations:
+        start:
+          protocol: arm-exec/2
+          verb: arm.describe
+          safetyTier: observe

@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Minimal wire-compatible Holoscan Image metadata schema for Isaac Sim 6.2.0.1 UCX.
+// Matches OgnUCXPublishImage.cpp field order (header, height, width, encoding, data, ...).
+
+include "tensor.fbs";
+include "isaac_header.fbs";
+
+namespace holoscan.schema;
+
+enum ImageEncoding : uint8 {
+  CUSTOM = 0,
+  RGB8 = 1,
+  RGBA8 = 2,
+  BGR8 = 3,
+  BGRA8 = 4,
+  R8_G8_B8 = 5,
+  B8_G8_R8 = 6,
+  MONO8 = 7,
+  MONO16 = 8,
+  MONO32 = 9,
+  MONO32F = 10,
+}
+
+enum ColorSpace : uint8 {
+  UNSPECIFIED = 0,
+}
+
+struct ImagePlaneLayout {
+  offset: uint64;
+  stride: uint64;
+  size: uint64;
+}
+
+table Image {
+  header: isaac.Header (id: 0);
+  height: int32 (id: 1);
+  width: int32 (id: 2);
+  encoding: ImageEncoding (id: 3);
+  data: Tensor (id: 4);
+  color_space: ColorSpace (id: 5);
+  row_stride: uint32 (id: 6);
+  bit_depth: uint32 (id: 7);
+  flags: uint32 (id: 8);
+  plane_layouts: [ImagePlaneLayout] (id: 9);
+}
+
+root_type Image;

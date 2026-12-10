@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+# Simulation-only robot-exec/2 arm-only execution profile for arp-sdk robot-gateway.
+# Connects to dora-moveit's arm_command node (arm-exec/2) backed by dora-isaac-sim-ucx
+# and NVIDIA Isaac Sim 6.2+ on loopback. No values in this file authorize physical motion.
+robot_id: so101-isaac-sim
+definition_version: "1"
+simulation: true
+versions:
+  schema: robot-exec/2
+  core: 0.2.0
+  package: so101-isaac-sim/1
+components:
+  - resource: arm
+    kind: arm
+    provider: arm-exec/2
+    capabilities:
+      api: arm_api
+      min_version: [1, 0]
+      digest: 7890f0cac983f62f2ac1fd0104f03042c4e0b6cd0401781e4094a65098ddfdf8
+      component_robot: so101
+    frames:
+      base: arm_base
+    endpoint:
+      host: 127.0.0.1
+      port: 12101
+      timeout_s: 0.5
+      token_env: ISAAC_SIM_ARM_EXEC_TOKEN
+    stop_evidence:
+      simulated: true
+      stillness_rad: 0.015
+      window_ns: 200000000
+      max_gap_ns: 100000000
+      max_age_ns: 500000000
+    execution:
+      simulated: true
+      health_ttl_ns: 2000000000
+      lease_ttl_ns: 5000000000
+      renewal_period_ns: 500000000
+      rearm_budgets_ns:
+        adapter: 500000000
+        relay: 500000000
+        provider: 1000000000
+  - resource: gripper
+    kind: gripper
+    provider: arm-exec/2

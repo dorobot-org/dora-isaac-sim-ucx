@@ -1,0 +1,172 @@
+# Arm description of the SO-101 (arm description format 1.0). The joint origins, axes and the tool offset follow
+# sim/so101.xml: each joint's origin is the pose of its MuJoCo body in the parent body, so the description's link
+# frames are the model's body frames; tests/test_fk.py checks that the two agree (README.md lists what was changed).
+# Simulation layout (qpos order, actuators) is not in here: the arm's joints are found in the MuJoCo model by name.
+format: arm_description
+version: '1.0'
+name: so101
+collision_margin: 0.01
+chains:
+  main:
+    mount:
+      parent: world
+      xyz:
+      - 0.0
+      - 0.0
+      - 0.0
+      rpy:
+      - 0.0
+      - 0.0
+      - 0.0
+    joints:
+    - name: shoulder_pan
+      type: revolute
+      lower: -1.91986
+      upper: 1.91986
+      velocity: 3.0
+      effort: 3.35
+      acceleration: 5.0
+      axis:
+      - 0.0
+      - 0.0
+      - 1.0
+      origin:
+        xyz:
+        - 0.0388353
+        - -8.97657e-09
+        - 0.0624
+        rpy:
+        - 0.0
+        - 3.141592653589793
+        - 0.0
+    - name: shoulder_lift
+      type: revolute
+      lower: -1.74533
+      upper: 1.74533
+      velocity: 3.0
+      effort: 3.35
+      acceleration: 5.0
+      axis:
+      - 0.0
+      - 0.0
+      - 1.0
+      origin:
+        xyz:
+        - -0.0303992
+        - -0.0182778
+        - -0.0542
+        rpy:
+        - 0.0
+        - -1.5707963267948966
+        - -1.5707963267948966
+    - name: elbow_flex
+      type: revolute
+      lower: -1.69
+      upper: 1.69
+      velocity: 3.0
+      effort: 3.35
+      acceleration: 5.0
+      axis:
+      - 0.0
+      - 0.0
+      - 1.0
+      origin:
+        xyz:
+        - -0.11257
+        - -0.028
+        - 0.0
+        rpy:
+        - 0.0
+        - 0.0
+        - 1.5707963267948966
+    - name: wrist_flex
+      type: revolute
+      lower: -1.65806
+      upper: 1.65806
+      velocity: 3.0
+      effort: 3.35
+      acceleration: 8.0
+      axis:
+      - 0.0
+      - 0.0
+      - 1.0
+      origin:
+        xyz:
+        - -0.1349
+        - 0.0052
+        - 0.0
+        rpy:
+        - 0.0
+        - 0.0
+        - -1.5707963267948966
+    - name: wrist_roll
+      type: revolute
+      lower: -2.74385
+      upper: 2.84121
+      velocity: 3.0
+      effort: 3.35
+      acceleration: 8.0
+      axis:
+      - 0.0
+      - 0.0
+      - 1.0
+      origin:
+        xyz:
+        - 0.0
+        - -0.0611
+        - 0.0181
+        rpy:
+        - 1.5707963267948966
+        - 0.04867951485346193
+        - 3.141592653589793
+    collision:
+    - link: base
+      shape: sphere
+      size:
+      - 0.025
+    - link: link1
+      shape: sphere
+      size:
+      - 0.0225
+    - link: link2
+      shape: sphere
+      size:
+      - 0.02
+    - link: link3
+      shape: sphere
+      size:
+      - 0.0175
+    - link: link4
+      shape: sphere
+      size:
+      - 0.015
+    tool:
+      xyz:
+      - 0.006
+      - -0.000218
+      - -0.085
+    named_poses:
+      home:
+      - 0.0
+      - -1.0
+      - 1.0
+      - 0.0
+      - 0.0
+      safe:
+      - 0.0
+      - -1.0
+      - 1.0
+      - 0.0
+      - 0.0
+      zero:
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      up:
+      - 0.0
+      - -1.4
+      - 1.4
+      - 0.0
+      - 0.0

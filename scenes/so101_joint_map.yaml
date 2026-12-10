@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Joint mapping between Isaac Sim UCX JointState/JointCommand vectors and dora-moveit SO-101 chains.
+# Stock Isaac Sim so101_ucx_robot_only.usda publishes unnamed 6-DOF vectors in this exact order.
+ucx_joint_names:
+  - shoulder_pan
+  - shoulder_lift
+  - elbow_flex
+  - wrist_flex
+  - wrist_roll
+  - gripper
+
+chains:
+  main:
+    - shoulder_pan
+    - shoulder_lift
+    - elbow_flex
+    - wrist_flex
+    - wrist_roll
+
+gripper:
+  joint: gripper
+  closed_rad: 0.0
+  open_rad: 1.0

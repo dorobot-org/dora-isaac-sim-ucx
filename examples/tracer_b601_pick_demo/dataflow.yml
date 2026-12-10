@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+# Full mobile-manipulation Dora dataflow against live NVIDIA Isaac Sim 6.2+ (RTX GPU):
+#   Tracer Mini + ReBot B601-RS + parallel gripper + mast D415 + dorsal D405 + RTX LiDAR + DPT1 TF
+#
+# Prerequisites:
+#   1. Launch Isaac Sim: ./tools/run_mobile_manip_sim.sh --substeps 4 --render-every 5 --lidar-max-points 20000
+#   2. Run from repo root:
+#      PYTHONPATH="" PATH="$PWD/.venv/bin:$PATH" dora run examples/tracer_b601_pick_demo/dataflow.yml
+
+nodes:
+  - id: isaac_mobile_manip
+    path: python
+    args: -m dora_isaac_sim_ucx.mobile_manip_node
+    env:
+      ROBOT_DESCRIPTION: ../../arms/b601_rs.arm.yaml
+      ISAAC_JOINT_MAP: ../../scenes/tracer_b601_joint_map.yaml
+      ISAAC_UCX_TRANSPORT: "ucx"
+      ISAAC_UCX_HOST: "127.0.0.1"
+      ISAAC_UCX_PORT: "50008"
+      ISAAC_SIDECAR_PORT: "50009"
+      ISAAC_CONNECT_TIMEOUT_S: "30.0"
+      ISAAC_CONNECT_SETTLE_S: "3.5"
+      ISAAC_GRAVITY_TRIM_KI: "0.0"
+      ISAAC_PUBLISH_CAMERA: "1"
+      ISAAC_PUBLISH_CLOCK: "1"
+    inputs:
+      tick: dora/timer/millis/20
+      joint_setpoint: arm_gate/joint_setpoint
+      stop: arm_gate/stop
+      estop: arm_gate/estop
+      release: arm_gate/release
+      end_effector: arm_gate/end_effector
+      cmd_vel: mission_coordinator/cmd_vel
+      arm: mission_coordinator/arm
+      chassis_estop: mission_coordinator/chassis_estop
+    outputs:
+      - arm_joint_state
+      - arm_status
+      - chassis_state
+      - odom
+      - imu
+      - lidar_cloud
+      - sim_truth
+      - dpt1_tf
+      - camera_front_rgb
+      - camera_wrist_rgb
+      - sim_clock
+
+  - id: arm_gate
+    path: python
+    args: -m dora_moveit.nodes.arm_gate
+    env:
+      ROBOT_DESCRIPTION: ../../arms/b601_rs.arm.yaml
+    inputs:
+      tick: dora/timer/millis/50
+      arm_status: isaac_mobile_manip/arm_status
+      setpoint_in: mission_coordinator/setpoint_in
+      end_effector_in: mission_coordinator/end_effector_in
+      stop_request: mission_coordinator/stop_request
+      estop_request: mission_coordinator/estop_request
+      release_request: mission_coordinator/release_request
+    outputs:
+      - joint_setpoint
+      - stop
+      - estop
+      - release
+      - end_effector
+      - halt
+      - gate_status
+
+  - id: pose_tree_node
+    path: python
+    args: pose_tree_node.py
+    inputs:
+      dpt1_tf: isaac_mobile_manip/dpt1_tf
+    outputs:
+      - tf_summary
+
+  - id: perception_monitor
+    path: python
+    args: perception_monitor.py
+    env:
+      DEMO_SNAPSHOT_DIR: ../../work_demo/snapshots
+    inputs:
+      lidar_cloud: isaac_mobile_manip/lidar_cloud
+      imu: isaac_mobile_manip/imu
+      camera_front_rgb: isaac_mobile_manip/camera_front_rgb
+      camera_wrist_rgb: isaac_mobile_manip/camera_wrist_rgb
+    outputs:
+      - perception_status
+
+  - id: mission_coordinator
+    path: python
+    args: mission_coordinator.py
+    env:
+      DEMO_TARGET_X_M: "0.55"
+      DEMO_REPORT_PATH: ../../work_demo/mission_report.json
+      DEMO_TIMEOUT_S: "45.0"
+    inputs:
+      tick: dora/timer/millis/50
+      arm_joint_state: isaac_mobile_manip/arm_joint_state
+      chassis_state: isaac_mobile_manip/chassis_state
+      sim_truth: isaac_mobile_manip/sim_truth
+      odom: isaac_mobile_manip/odom
+      tf_summary: pose_tree_node/tf_summary
+      perception_status: perception_monitor/perception_status
+    outputs:
+      - cmd_vel
+      - arm
+      - chassis_estop
+      - setpoint_in
+      - end_effector_in
+      - stop_request
+      - estop_request
+      - release_request

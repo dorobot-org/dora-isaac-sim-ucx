@@ -116,6 +116,18 @@ PYTHONPATH="" .venv/bin/dora-moveit-check arm-exec --package . --arm b601_rs --w
   --health-ttl-ns 2000000000 --lease-ttl-ns 5000000000
 ```
 
+### 5. Run the Full 5-Node Mobile-Manipulator Demo (`examples/tracer_b601_pick_demo/`)
+
+Runs `isaac_mobile_manip`, `dora-moveit` `arm_gate`, `pose_tree_node` (live `DPT1`), `perception_monitor` (RTX LiDAR clearance + D415/D405 green-cube detection + PNG snapshots), and `mission_coordinator` (approach `WorkTable` → `arm_requires_still_base` disarm interlock → pre-grasp + open dual gripper → reach & grasp → lift → stow):
+
+```bash
+# CPU-only mock (no GPU required, ~12 s)
+./examples/tracer_b601_pick_demo/run_demo.sh --mock
+
+# Live Isaac Sim 6.2+ on RTX GPU (start ./tools/run_mobile_manip_sim.sh first)
+./examples/tracer_b601_pick_demo/run_demo.sh
+```
+
 ## Verified Results (Isaac Sim 6.2.0.1, RTX 5090, `dora-moveit` `442ff01`)
 
 | Suite | Target / Adapter | Result | Highlights |
@@ -127,6 +139,7 @@ PYTHONPATH="" .venv/bin/dora-moveit-check arm-exec --package . --arm b601_rs --w
 | Phase 2 B601-RS `arm-exec/2` | `b601_isaac_fake` + live `b601_isaac_sim` | **15/15 PASS** (both) | Live Isaac Sim: `move_measured: 0.0042 rad`, dual-finger `gripper: 0.001`, `revoke_evidence <= 0.0003 rad`, 0 tracebacks |
 | Phase 2 Live Mobile-Manipulator E2E | `mobile_manip_node` (Tracer Mini + B601-RS) | **PASS** | ~34 Hz live control, chassis drove `0.296 m` (`DPT1` & `UCX Odometry` exact match), arm tracked `[0.35, 0.45, 0.25]` (`<= 0.019 rad` while driving), dual gripper symmetric (`0.0453 / 0.0449 m`), malformed `chassis_estop` stopped wheels to `0.0000 rad/s`, live `20,000`-pt RTX LiDAR, live IMU (`1g` + yaw rate), lit 640×480 D415 & D405 RGB |
 | `dora-pose-tree` Rust `DPT1` Interop | `dora-pose-tree-wire` (`apply_wire_bytes`) | **PASS** | Byte-for-byte decode of `FrameManifest` + `StaticBatch` + `DynamicBatch` and multi-hop `map -> laser_frame` / `map -> wrist_d405_link` lookups in Rust `PoseTree` |
+| 5-Node Mobile-Manip Demo (`examples/tracer_b601_pick_demo/`) | Mock & Live Isaac Sim `6.2.0.1` (`dora run`) | **PASS** | All 5 Dora nodes exit 0 (`arm_gate`, `pose_tree_node`, `perception_monitor`, `mission_coordinator`, `isaac_mobile_manip`): drove `0.506 m` to `WorkTable` (`0.583 m` RTX LiDAR clearance), D415 detected `TargetGreen` (`4,126 px`), `590` live `DPT1` packets, full pre-grasp/grasp/lift/stow in `28.5 s` |
 
 ## `arp-sdk` Integration (`packs/`)
 

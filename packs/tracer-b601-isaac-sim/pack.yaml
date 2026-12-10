@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: openrobot.dev/v1alpha1
+kind: RobotPack
+
+metadata:
+  name: tracer-b601-isaac-sim
+  version: 0.1.0
+
+# AgileX Tracer Mini + ReBot B601-RS + parallel gripper + D415/D405 + RTX LiDAR
+# running in NVIDIA Isaac Sim 6.2+ over UCX + UDP sidecar, bridged into dora-nav
+# (nav-exec/2), dora-moveit (arm-exec/2), and dora-pose-tree (DPT1) by
+# dora-isaac-sim-ucx. Zero changes to arp-sdk, dora-nav, or dora-moveit required.
+robot:
+  vendor: openrobot-sim
+  model: tracer-b601-isaac-sim
+  embodiment: mobile_manipulator
+
+safetyPrimitives:
+  - name: estop
+    verb: robot.estop
+  - name: heartbeat
+    verb: robot.heartbeat
+  - name: release-control
+    verb: robot.release_control
+
+provides:
+  capabilities:
+    - id: robot.base.move-to
+      version: 1.0.0
+      operations:
+        start:
+          protocol: nav-exec/2
+          verb: nav.move_to
+          safetyTier: safe_motion
+        cancel:
+          protocol: nav-exec/2
+          verb: nav.cancel
+          safetyTier: safe_motion
+    - id: robot.arm.move-named
+      version: 1.0.0
+      operations:
+        start:
+          protocol: arm-exec/2
+          verb: arm.move_named
+          safetyTier: safe_motion
+        cancel:
+          protocol: arm-exec/2
+          verb: arm.cancel
+          safetyTier: safe_motion
+    - id: robot.arm.move-joints
+      version: 1.0.0
+      operations:
+        start:
+          protocol: arm-exec/2
+          verb: arm.move_joints
+          safetyTier: safe_motion
+        cancel:
+          protocol: arm-exec/2
+          verb: arm.cancel
+          safetyTier: safe_motion
+    - id: robot.gripper.command
+      version: 1.0.0
+      operations:
+        start:
+          protocol: arm-exec/2
+          verb: gripper.command
+          safetyTier: safe_motion
+    - id: robot.state.snapshot
+      version: 1.0.0
+      operations:
+        start:
+          protocol: robot-exec/2
+          verb: robot.describe
+          safetyTier: observe

@@ -1,44 +1,63 @@
 # dora-isaac-sim-ucx
 
-Apache-2.0 Dora simulator bridge for **NVIDIA Isaac Sim 6.2+** over **UCX**, providing a drop-in external package for **`dora-moveit`** (`arm_controller_contract` 1.2 / `arm-exec/2`) and **`arp-sdk`** (`robot-gateway` `RobotPack`) with **zero core edits** to either codebase.
+Apache-2.0 Dora simulator bridge for **NVIDIA Isaac Sim 6.2+** over **UCX** (+ lightweight loopback UDP sidecar), providing a drop-in external package for **`dora-moveit`** (`arm_controller_contract` 1.2 / `arm-exec/2`), **`dora-nav`** (`chassis_contract` 1.3 / `SENSOR_CONTRACT`), **`dora-pose-tree`** (`DPT1`), and **`arp-sdk`** (`robot-gateway` `RobotPack` / `robot-exec/2`) with **zero core edits** to any of those repositories.
 
 ## Positioning (2-Tier Simulation Strategy)
 
 - **Tier 1 (CPU / ARM64 PR CI — 10–30 s):** Keep `sim2d_dora` and `dora-mujoco` for fast deterministic L1/L2 CI conformance without a GPU.
-- **Tier 2 (x86_64 RTX GPU — L2.5/L3):** Use `dora-isaac-sim-ucx` on an RTX host for photorealistic camera rendering (`isaac.Image` GPU-direct), 3D PhysX articulation dynamics, and mobile-manipulator validation.
+- **Tier 2 (x86_64 RTX GPU — L2.5/L3):** Use `dora-isaac-sim-ucx` on an RTX host for photorealistic dual-camera rendering (`isaac.Image` GPU-direct), RTX LiDAR raytracing, 3D PhysX mobile-manipulator dynamics, and `dora-pose-tree` live TF validation.
 
 ## Architecture
 
+### Phase 1: SO-101 Arm + Gripper (`dora_isaac_sim_ucx.node`)
+
 ```text
 Isaac Sim 6.2+ (nvcr.io/nvidia/isaac-sim:6.2.0.1)
-  isaac_sim_ucx.py --scene so101_ucx_robot_only.usda --port 50008
+  so101_ucx_robot_only.usda --port 50008
     │  UCX tags (FlatBuffers, no Holoscan 5 runtime dep):
     │    RX: isaac.JointState (0xe2e1a077), isaac.Time (0xb1ebcedf),
     │        isaac.Image (0x1018c86b, 2-stage metadata + CUDA tensor)
     │    TX: isaac.JointCommand (0x3ad708d3, file_id="IJCM")
     ▼
-dora-isaac-sim-ucx (Python node: wire_codec + UcxTransport + IsaacSimArmBridge)
-  • Dedicated UCX pump thread: continuous hold/setpoint reply on every JointState
-    (prevents UCXSubscribeJointCommand timeoutMs=UINT32_MAX deadlock)
-  • Drop-oldest GPU-direct camera drain (decouples camera FPS from control rate)
-  • SetpointAdapterCore + GripperCore + velocity/accel DriveProfile
-  • Velocity-gated static gravity-sag trim + constant-command braking rest lock
-  • Host CLOCK_MONOTONIC SourceStamper + monotonic seq + fail-closed disconnect
-    │
+dora_isaac_sim_ucx.node (wire_codec + UcxTransport + IsaacSimArmBridge)
     ├── arm_joint_state, arm_status ──▶ dora-moveit (arm_gate -> planner -> arm_command)
     ├── camera_rgb, sim_clock        ──▶ perception / logging nodes
     └── arm-exec/2 (loopback UDP)    ──▶ arp-sdk robot-gateway (packs/so101-isaac-sim/)
 ```
 
+### Phase 2: Tracer Mini + ReBot B601-RS Mobile Manipulator (`dora_isaac_sim_ucx.mobile_manip_node`)
+
+```text
+Isaac Sim 6.2+ (tools/isaac_sim_mobile_manip.py + scenes/generated/tracer_b601_ucx.usd)
+  │  UCX port 50008 (12 DOFs: 4 wheels + 6 B601 arm + 2 parallel gripper fingers):
+  │    RX: isaac.JointState, isaac.Time, isaac.Odometry (0xf688d3f5),
+  │        holoscan.schema.Imu (0x59efb15f),
+  │        isaac.Image (mast D415 640x480), isaac.Image.wrist (dorsal D405 640x480)
+  │    TX: isaac.JointCommand ("IJCM", wheel velocities + arm/gripper positions)
+  │  UDP sidecar port 50009:
+  │    b"XYZI" -> chunked cloud.XYZI/v1 (360° RTX LiDAR)
+  │    b"TRTH" -> pose.map_base/v1 (live PhysX sim.truth)
+  │    b"DPT1" -> dora-pose-tree v1 FrameManifest + StaticBatch + DynamicBatch
+  ▼
+dora_isaac_sim_ucx.mobile_manip_node (IsaacSimArmBridge + ChassisController + SidecarUdpReceiver)
+  ├── arm_joint_state, arm_status     ──▶ dora-moveit (b601_rs + dual-finger gripper)
+  ├── chassis_state, odom, imu,       ──▶ dora-nav (chassis_contract 1.3 + SDK 1.2)
+  │   lidar_cloud, sim_truth
+  ├── dpt1_tf                         ──▶ dora-pose-tree (DPT1 binary wire)
+  ├── camera_front_rgb, camera_wrist_rgb, sim_clock
+  └── robot-exec/2 (base+arm+gripper) ──▶ arp-sdk robot-gateway (packs/tracer-b601-isaac-sim/)
+```
+
 ## Key Engineering Details
 
-1. **Zero Holoscan 5 runtime dependency:** Minimal wire-compatible `.fbs` schemas are vendored in `schemas/`, verified against golden binary fixtures (`tests/fixtures/*.bin`) captured directly from Isaac Sim `6.2.0.1`.
-2. **UCX 1.19+ compatibility:** `UcxTransport` pins `UCX_CM_USE_ALL_DEVICES=n`, enables `UCX_TLS=tcp,cuda_copy,self` for 2-stage GPU-direct `isaac.Image`, and primes the CUDA primary context via RMM before constructing `UCXContext`.
+1. **Zero Holoscan 5 runtime dependency:** Minimal wire-compatible `.fbs` schemas (`schemas/*.fbs`) cover `JointState`, `JointCommand` (`"IJCM"`), `Time`, `Image`, `Odometry`, and `Imu`, verified against golden binary fixtures (`tests/fixtures/*.bin`) captured directly from Isaac Sim `6.2.0.1`.
+2. **UCX 1.19+ / 1.21+ compatibility:** `UcxTransport` pins `UCX_CM_USE_ALL_DEVICES=n`, enables `UCX_TLS=tcp,cuda_copy,self` for 2-stage GPU-direct cameras, primes the CUDA primary context via RMM before creating `UCXContext`, and runs a dedicated pump thread that continuously drains all active tags and replies to every `JointState` so `timeoutMs=UINT32_MAX` never deadlocks physics.
 3. **PhysX drive behavior on Isaac Sim <= 6.2.1.0:**
-   - Isaac Sim ignores UCX `kp`/`kd` and uses USD articulation drive gains.
-   - Implicit PhysX drives report non-zero unconstrained velocity bias at rest and exhibit ~0.03 rad static gravity sag on soft joints. `IsaacSimArmBridge` uses finite-difference joint velocity (`dq/dt`), a connect-time static equilibrium settle window, a low-speed-gated gravity-sag integral trim, and a constant-command braking rest lock so stops and estops hold to `< 0.003 rad`.
-4. **Fail-closed disconnect:** Isaac Sim binds one UCX client per port and resets the USD stage on disconnect. Any UCX disconnect immediately trips `estop`, emits a final `enabled=false` status, and exits the node cleanly.
-5. **CPU-only wire-faithful mock (`so101_isaac_fake`):** `MockUcxTransport` encodes and decodes real `isaac.JointCommand` (`"IJCM"`) and `isaac.JointState` FlatBuffers on every physics tick so L1 and `arm-exec/2` conformance run without a GPU.
+   - Isaac Sim ignores UCX `kp`/`kd` and uses USD `DriveAPI` gains (`N·m/deg` for angular drives).
+   - `IsaacSimArmBridge` uses duplicate-sample-guarded finite-difference joint velocity (`dq/dt` only when `sim_time_ns` advances), a connect-time sim-time settle window (`>= 0.75 s` sim time), optional low-speed-gated gravity-sag trim, and a constant-command braking rest lock so stops and estops hold cleanly (`< 0.003 rad`).
+   - Parallel dual-finger grippers (`gripper_joint1` + `gripper_joint2`) are driven symmetrically via `gripper.mimic_joints` in `scenes/tracer_b601_joint_map.yaml`.
+4. **Fail-closed safety:** Any UCX disconnect trips `estop`, emits a final `enabled=false` status, disarms the chassis, and exits cleanly. `ChassisController` implements `chassis_contract` 1.3 + SDK 1.2 source-time feedback (boot disarmed, explicit `arm`, level-sensitive `estop` where malformed payloads fail closed to `true`, `cmd_timeout_s <= 0.5`, speed clamping, `base_silent` & `upstream_lost` disarms, distinct `odom.wheel/v2`).
+5. **CPU-only wire-faithful mocks (`so101_isaac_fake`, `b601_isaac_fake`):** `MockUcxTransport` round-trips real FlatBuffers (`JointCommand`, `JointState`, `Time`, `Odometry`, `Imu`) in-process so L0/L1 and `arm-exec/2` conformance run on CPU-only hosts without a GPU.
 
 ## Quickstart
 
@@ -55,56 +74,64 @@ uv pip install --python .venv/bin/python -e ".[ucx]"
 ### 2. Run Unit & Golden Fixture Tests
 
 ```bash
-.venv/bin/pytest -v
+PYTHONPATH="" .venv/bin/pytest -v
 ```
 
-### 3. Boot Isaac Sim 6.2.0.1 (SO-101 Scene)
+### 3. Build & Launch the Phase 2 Mobile-Manipulator USD Scene (Local CAD URDFs)
+
+Vendor CAD STL meshes are kept out of git; build the local USD scene from your Tracer Mini and ReBot B601-RS URDF directories:
 
 ```bash
-./isaac_sim run -y \
-  --cache-root /path/to/isaac-sim-cache \
-  --scene /path/to/dora-isaac-sim-ucx/scenes/so101_ucx_robot_only.usda \
-  -- --port 50008
+# 1. Merge Tracer Mini + ReBot B601-RS URDFs and copy local STL meshes into git-ignored scenes/generated/
+.venv/bin/python tools/merge_tracer_b601_urdf.py \
+  --tracer-dir /path/to/tracer_mini_description \
+  --b601-dir /path/to/rebotarm_bringup/description \
+  --out-dir scenes/generated/urdf_bundle
+
+# 2. Import URDF into Isaac Sim 6.2+ and author PhysX drives, D415/D405 cameras, RTX LiDAR, IMU & UCX ActionGraph
+docker run --rm --init --network host --entrypoint "" --gpus all \
+  --env NVIDIA_DRIVER_CAPABILITIES=all --env ACCEPT_EULA=Y --env PRIVACY_CONSENT=Y \
+  --user "$(id -u):1234" --env HOME=/isaac-sim --volume /etc/passwd:/etc/passwd:ro \
+  --volume "$PWD:/work:rw" --workdir /work \
+  nvcr.io/nvidia/isaac-sim:6.2.0.1 \
+  /isaac-sim/python.sh /work/tools/build_tracer_b601_usd.py \
+    --urdf /work/scenes/generated/urdf_bundle/tracer_b601_rs.urdf \
+    --out /work/scenes/generated/tracer_b601_ucx.usd
+
+# 3. Launch headless Isaac Sim 6.2+ UCX + UDP sidecar
+./tools/run_mobile_manip_sim.sh --substeps 4 --render-every 5 --lidar-max-points 20000
 ```
 
 ### 4. Run `dora-moveit-check` Conformance Suites
 
 ```bash
-# L0 + L1 (CPU-only wire-faithful mock, incl. gripper + A9.source_stamps)
-dora-moveit-check check --package . --arm so101 --level 1 --workspace ./work
+# Phase 1 (SO-101) — L0 + L1 (CPU mock) or --level 2 (live Isaac Sim)
+PYTHONPATH="" .venv/bin/dora-moveit-check check --package . --arm so101 --level 1 --workspace ./work
 
-# L0 + L1 + Live L2 (against running Isaac Sim 6.2.0.1 on port 50008)
-dora-moveit-check check --package . --arm so101 --level 2 --workspace ./work
+# Phase 2 (ReBot B601-RS on Tracer Mini) — L0 + L1 + Live L2 (against running Isaac Sim 6.2.0.1)
+PYTHONPATH="" .venv/bin/dora-moveit-check check --package . --arm b601_rs --level 2 --workspace ./work
 
-# Live arm-api (against running Isaac Sim 6.2.0.1 + fake)
-dora-moveit-check arm-api --package . --arm so101 --workspace ./work
-
-# arm-exec/2 (managed mode, all 15 steps incl. gripper & settle-stop)
-dora-moveit-check arm-exec --package . --arm so101 --workspace ./work \
+# arm-exec/2 (managed mode, all 15 steps incl. dual-finger gripper & settle-stop)
+PYTHONPATH="" .venv/bin/dora-moveit-check arm-exec --package . --arm b601_rs --workspace ./work \
   --health-ttl-ns 2000000000 --lease-ttl-ns 5000000000
 ```
 
 ## Verified Results (Isaac Sim 6.2.0.1, RTX 5090, `dora-moveit` `442ff01`)
 
-| Suite | Adapter | Result | Highlights |
+| Suite | Target / Adapter | Result | Highlights |
 | --- | --- | --- | --- |
-| Unit & Golden Fixtures (`pytest`) | Codec + Mock + Pack | **16/16 PASS** | Exact wire fixtures (`376 B` JointState, `32 B` Time, `152 B` Image meta, `328 B` `"IJCM"` JointCommand) + offline `arp-sdk` capability pin match |
-| L0 Static Checks | `so101_isaac_fake`, `so101_isaac_sim` | **9/9 PASS** | Manifest 1.2, safety wiring, `static.core_untouched` PASS |
-| L1 Conformance | `so101_isaac_fake` | **21/21 PASS** (1 mode SKIP) | `A1`–`A9` (2,562 stamped states) + `E1`–`E4` gripper checks |
-| Live L2 Conformance | `so101_isaac_sim` (Isaac Sim 6.2.0.1) | **6/6 PASS (`level: L2`)** | `boot_still: 0.0000 rad`, `reach: 0.0088 rad < 0.02` (5 targets), `stop: 0.54 s / 0.0026 rad`, `estop: 0.0000 rad`, 0 tracebacks |
-| Live `arm-api` | `so101_isaac_sim` + `so101_isaac_fake` | **13/13 PASS** | `move_named up: 0.0058 rad`, `stop_mid_move`, `estop_app_port`, `gripper_open`/`gripper_close` |
-| `arm-exec/2` | `so101_isaac_fake` | **15/15 PASS** | Full `describe` → `revoke`/`evidence` → `rearm` → `move_measured` → `gripper` → `retire` (`settle-stop`) → `cancel` → `lease_lapse` → `health_lapse` → `operator_estop` |
-| Live `arm-exec/2` | `so101_isaac_sim` (Isaac Sim 6.2.0.1) | **15/15 PASS** | `revoke_evidence: 0.0000 rad`, `move_measured: 0.0029 rad`, `gripper: 0.000`, `settle_after_success`, 0 tracebacks |
-| Live Camera + Clock E2E | `so101_isaac_sim` (Isaac Sim 6.2.0.1) | **PASS** | `640x480 rgb8` (`921600 B`, GPU-direct 2-stage), 25 frames / 80 control ticks in 1.70 s, max inter-state delta `47.5 ms` (`< 500 ms` `arp-sdk` budget) |
+| Unit & Golden Fixtures (`pytest`) | Codecs + Mock + Chassis + Packs | **24/24 PASS** | Golden Isaac Sim 6.2.0.1 fixtures (`JointState 376 B`, `Time 32 B`, `Image meta 152 B`, `JointCommand 328 B "IJCM"`, `Odometry 456 B`, `Imu 120 B`) + `DPT1` + `dora-nav` + `chassis_contract` 1.3 + both `arp-sdk` capability pins |
+| Phase 1 SO-101 L0 / L1 / Live L2 | `so101_isaac_fake`, `so101_isaac_sim` | **9/9, 21/21, 6/6 PASS (`level: L2`)** | `boot_still: 0.0000 rad`, `reach: 0.0088 rad`, `stop: 0.54 s / 0.0026 rad`, `estop: 0.0000 rad`, `static.core_untouched` PASS |
+| Phase 1 SO-101 `arm-api` & `arm-exec/2` | `so101_isaac_fake` + live `so101_isaac_sim` | **13/13, 15/15 PASS** | `move_measured: 0.0029 rad`, `gripper: 0.000`, 0 tracebacks |
+| Phase 2 B601-RS L0 / L1 / Live L2 | `b601_isaac_fake`, `b601_isaac_sim` | **9/9, 21/21, 6/6 PASS (`level: L2`)** | `boot_still: 0.0008 rad`, `reach: 0.0048 rad < 0.02`, `stop: 0.78 s / 0.0012 rad`, `estop: 0.0001 rad`, `static.core_untouched` PASS |
+| Phase 2 B601-RS `arm-exec/2` | `b601_isaac_fake` + live `b601_isaac_sim` | **15/15 PASS** (both) | Live Isaac Sim: `move_measured: 0.0042 rad`, dual-finger `gripper: 0.001`, `revoke_evidence <= 0.0003 rad`, 0 tracebacks |
+| Phase 2 Live Mobile-Manipulator E2E | `mobile_manip_node` (Tracer Mini + B601-RS) | **PASS** | ~34 Hz live control, chassis drove `0.296 m` (`DPT1` & `UCX Odometry` exact match), arm tracked `[0.35, 0.45, 0.25]` (`<= 0.019 rad` while driving), dual gripper symmetric (`0.0453 / 0.0449 m`), malformed `chassis_estop` stopped wheels to `0.0000 rad/s`, live `20,000`-pt RTX LiDAR, live IMU (`1g` + yaw rate), lit 640×480 D415 & D405 RGB |
+| `dora-pose-tree` Rust `DPT1` Interop | `dora-pose-tree-wire` (`apply_wire_bytes`) | **PASS** | Byte-for-byte decode of `FrameManifest` + `StaticBatch` + `DynamicBatch` and multi-hop `map -> laser_frame` / `map -> wrist_d405_link` lookups in Rust `PoseTree` |
 
-## `arp-sdk` Integration (`packs/so101-isaac-sim/`)
+## `arp-sdk` Integration (`packs/`)
 
-`packs/so101-isaac-sim/` provides an Apache-2.0 `RobotPack` (`pack.yaml`) and an arm-only `robot-exec/2` execution profile (`execution.yaml`) with the offline-computed `arm_api` capability digest for `arms/so101.arm.yaml`. `robot-gateway` connects directly to `dora-moveit`'s `arm_command` (`arm-exec/2`) loopback endpoint with zero modifications to `arp-sdk`.
-
-## Roadmap (Phase 2)
-
-- Mobile-manipulator USD scene (`Tracer Mini + ReBot B601 + D415 + D405 + RTX LiDAR`) using extrinsics from `dora-pose-tree/examples/tracer_b601/`.
-- Thin Isaac Sim Python/ScriptNode sidecar for RTX LiDAR (`XYZITRR`/`SOURCE_CLOUD`), `sim.truth` (`pose.map_base/v1`), `dora-pose-tree` `DPT1` TF, and diff-drive `cmd_vel` → wheel velocity mapping for `dora-nav`.
+- `packs/so101-isaac-sim/` — arm-only `RobotPack` + `robot-exec/2` profile with offline-verified `so101` capability digest.
+- `packs/tracer-b601-isaac-sim/` — combined mobile-manipulator `RobotPack` + `robot-exec/2` profile (`base` + `arm` + `gripper`, `arm_requires_still_base: true`) with offline-verified `b601_rs` capability digest.
 
 ## License
 

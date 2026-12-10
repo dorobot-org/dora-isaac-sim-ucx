@@ -39,6 +39,7 @@ from dora_moveit.description.arm import ArmDescription
 from dora_isaac_sim_ucx.transport import CameraFrame, JointSample, SimTransport
 
 FULL_SPEED_S = 0.5
+FULL_SPEED_S_MOCK = 0.25
 SETPOINT_STALE_S = 0.06
 MAX_STEP_S = 0.05
 BRAKE_REST_VELOCITY = 0.015  # rad/s: lock constant hold target once nearly still (well below 0.05 stop_velocity)
@@ -55,6 +56,11 @@ class GripperSpec:
     ucx_index: int
     closed_rad: float
     open_rad: float
+    mimic_ucx_indices: Tuple[int, ...] = ()
+
+    @property
+    def all_ucx_indices(self) -> Tuple[int, ...]:
+        return (self.ucx_index,) + self.mimic_ucx_indices
 
     def norm_to_rad(self, norm: float) -> float:
         u = float(np.clip(norm, 0.0, 1.0))
@@ -69,12 +75,13 @@ class GripperSpec:
 
 @dataclass(frozen=True)
 class UcxJointMap:
-    """Maps ``dora-moveit`` chain joints + optional gripper to Isaac Sim UCX vector indices."""
+    """Maps ``dora-moveit`` chain joints + optional gripper + optional wheels to Isaac Sim UCX vector indices."""
 
     ucx_joint_names: Tuple[str, ...]
     spec: Dict[str, Tuple[str, ...]]
     chain_indices: Dict[str, np.ndarray]
     gripper: Optional[GripperSpec] = None
+    wheel_indices: Optional[Tuple[int, int, int, int]] = None
 
     @property
     def num_ucx_joints(self) -> int:
@@ -132,18 +139,39 @@ class UcxJointMap:
             gname = str(gcfg["joint"])
             if gname not in name_to_idx:
                 raise ValueError(f"Gripper joint {gname!r} not in ucx_joint_names {list(ucx_names)}")
+            mimic_idxs = []
+            for mname in gcfg.get("mimic_joints") or ():
+                ms = str(mname)
+                if ms not in name_to_idx:
+                    raise ValueError(f"Gripper mimic joint {ms!r} not in ucx_joint_names {list(ucx_names)}")
+                mimic_idxs.append(name_to_idx[ms])
             gripper_spec = GripperSpec(
                 joint_name=gname,
                 ucx_index=name_to_idx[gname],
                 closed_rad=float(gcfg.get("closed_rad", 0.0)),
                 open_rad=float(gcfg.get("open_rad", 1.0)),
+                mimic_ucx_indices=tuple(mimic_idxs),
             )
+
+        wheel_indices: Optional[Tuple[int, int, int, int]] = None
+        wcfg = data.get("wheels")
+        if wcfg is not None:
+            if not isinstance(wcfg, (list, tuple)) or len(wcfg) != 4:
+                raise ValueError("wheels must be a 4-element list [fl, fr, rl, rr]")
+            widxs = []
+            for wn in wcfg:
+                ws = str(wn)
+                if ws not in name_to_idx:
+                    raise ValueError(f"Wheel joint {ws!r} not in ucx_joint_names {list(ucx_names)}")
+                widxs.append(name_to_idx[ws])
+            wheel_indices = (widxs[0], widxs[1], widxs[2], widxs[3])
 
         return cls(
             ucx_joint_names=ucx_names,
             spec=spec,
             chain_indices=chain_indices,
             gripper=gripper_spec,
+            wheel_indices=wheel_indices,
         )
 
 
@@ -206,14 +234,16 @@ class IsaacSimArmBridge:
         self.last_sim_time_ns: int = 0
         self._last_tick: Optional[float] = None
         self._ucx_cmd: np.ndarray = np.zeros(joint_map.num_ucx_joints, dtype=float)
+        self._ucx_vel: np.ndarray = np.zeros(joint_map.num_ucx_joints, dtype=float)
         self._trim: Dict[str, np.ndarray] = {
             c.name: np.zeros(len(c.joints), dtype=float) for c in desc.chains
         }
+        full_speed_s = FULL_SPEED_S_MOCK if velocity_mode == "wire" else FULL_SPEED_S
         self._drives: Dict[str, DriveProfile] = {}
         for c in desc.chains:
             v = np.array([j.velocity for j in c.joints], dtype=float)
             a = np.array(
-                [j.acceleration if j.acceleration else j.velocity / FULL_SPEED_S for j in c.joints],
+                [j.acceleration if j.acceleration else j.velocity / full_speed_s for j in c.joints],
                 dtype=float,
             )
             self._drives[c.name] = DriveProfile(np.zeros(len(c.joints), dtype=float), v, a)
@@ -306,29 +336,51 @@ class IsaacSimArmBridge:
         return q, v_wire
 
     def _estimate_velocity(self, q: Positions, v_wire: Positions, sample: JointSample, dt_wall: float) -> Tuple[Positions, Positions]:
-        dt_sim = (sample.sim_time_ns - self._prev_sim_ns) * 1e-9 if sample.sim_time_ns > self._prev_sim_ns else 0.0
-        dt = dt_sim if dt_sim > 1e-4 else dt_wall
-        if self._prev_q is not None and dt > 1e-4:
-            v_fd = {c: (q[c] - self._prev_q[c]) / dt for c in q}
-        else:
-            v_fd = {c: np.zeros_like(q[c]) for c in q}
+        has_new_sim = sample.sim_time_ns > self._prev_sim_ns
+        dt_sim = (sample.sim_time_ns - self._prev_sim_ns) * 1e-9 if has_new_sim else 0.0
 
         if self.velocity_mode == "wire":
+            dt = dt_sim if dt_sim > 1e-4 else dt_wall
+            if self._prev_q is not None and dt > 1e-4:
+                v_fd = {c: (q[c] - self._prev_q[c]) / dt for c in q}
+            else:
+                v_fd = {c: np.zeros_like(q[c]) for c in q}
             v_out = v_wire
             v_still = {c: np.maximum(np.abs(v_wire[c]), np.abs(v_fd[c])) for c in q}
-        else:
-            # Live PhysX implicit drives report non-zero velocity bias at rest; use true dq/dt.
+            self._prev_q = {c: q[c].copy() for c in q}
+            self._prev_sim_ns = sample.sim_time_ns
+            self._v_still = {c: v_still[c].copy() for c in v_still}
+            return v_out, v_still
+
+        # Live PhysX implicit drives report non-zero velocity bias at rest; use true dq/dt.
+        # Only update finite-difference velocity when a genuinely new Isaac Sim physics sample
+        # arrives — otherwise intermediate Dora ticks seeing the same sample would compute dq=0
+        # and falsely report standstill mid-slew.
+        if has_new_sim and self._prev_q is not None and dt_sim > 1e-4:
+            v_fd = {c: (q[c] - self._prev_q[c]) / dt_sim for c in q}
             for c in q:
                 self._v_est[c] = 0.65 * v_fd[c] + 0.35 * self._v_est[c]
-            v_out = {c: self._v_est[c].copy() for c in q}
-            v_still = {c: np.maximum(np.abs(v_fd[c]), np.abs(self._v_est[c])) for c in q}
+            self._v_still = {c: np.maximum(np.abs(v_fd[c]), np.abs(self._v_est[c])) for c in q}
+            self._prev_q = {c: q[c].copy() for c in q}
+            self._prev_sim_ns = sample.sim_time_ns
+        elif self._prev_q is None:
+            self._prev_q = {c: q[c].copy() for c in q}
+            self._prev_sim_ns = sample.sim_time_ns
 
-        self._prev_q = {c: q[c].copy() for c in q}
-        self._prev_sim_ns = sample.sim_time_ns
-        self._v_still = {c: v_still[c].copy() for c in v_still}
+        v_out = {c: self._v_est[c].copy() for c in q}
+        v_still = {c: self._v_still[c].copy() for c in q}
         return v_out, v_still
 
-    def _apply_command(self, q_meas: Positions, v_still: Positions, now: float, dt: float) -> None:
+    def set_wheel_velocities(self, wheel_vel_rad_s: Tuple[float, float, float, float]) -> None:
+        """Set desired 4-wheel angular velocities ``(fl, fr, rl, rr)`` rad/s for the next UCX command."""
+        if self.map.wheel_indices is None:
+            return
+        for idx, vel in zip(self.map.wheel_indices, wheel_vel_rad_s):
+            self._ucx_vel[idx] = float(vel)
+
+    def _apply_command(
+        self, q_meas: Positions, v_still: Positions, now: float, dt: float, sample: Optional[JointSample] = None
+    ) -> None:
         cmd: AdapterCommand = self.core.command(now)
         if cmd.target is None:
             return
@@ -395,12 +447,19 @@ class IsaacSimArmBridge:
                 for c, idx in self.map.chain_indices.items():
                     self._ucx_cmd[idx] = self._rest_cmd[c]
 
-        # Gripper command
+        # Gripper command (primary + any symmetric parallel-finger mimic joints)
         if self.gripper is not None and self.map.gripper is not None:
             g_norm = self.gripper.command()
-            self._ucx_cmd[self.map.gripper.ucx_index] = self.map.gripper.norm_to_rad(g_norm)
+            g_val = self.map.gripper.norm_to_rad(g_norm)
+            for g_idx in self.map.gripper.all_ucx_indices:
+                self._ucx_cmd[g_idx] = g_val
 
-        self.transport.set_command(self._ucx_cmd)
+        # Keep wheel position targets aligned with current angles (wheels are velocity-driven)
+        if self.map.wheel_indices is not None and sample is not None:
+            for w_idx in self.map.wheel_indices:
+                self._ucx_cmd[w_idx] = float(sample.position[w_idx])
+
+        self.transport.set_command(self._ucx_cmd, self._ucx_vel)
 
     def tick(self, now: float) -> Optional[JointState]:
         """Run one control tick: check transport, step sync sim if applicable, measure, command."""
@@ -418,7 +477,7 @@ class IsaacSimArmBridge:
 
         # Apply command BEFORE stepping sync mock transport (for live UCX, pushes immediately to pump thread).
         q_cur, _ = self._extract_chains(sample)
-        self._apply_command(q_cur, self._v_still, now, dt)
+        self._apply_command(q_cur, self._v_still, now, dt, sample=sample)
 
         # Advance deterministic mock plant (no-op for live asynchronous Isaac Sim).
         self.transport.step_if_sync(dt)

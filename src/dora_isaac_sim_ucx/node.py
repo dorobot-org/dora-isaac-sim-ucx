@@ -220,13 +220,16 @@ def build_node_from_env(
                 dtype=float,
             )
         if joint_map.gripper is not None:
-            q0[joint_map.gripper.ucx_index] = joint_map.gripper.norm_to_rad(0.5)
+            g_init = joint_map.gripper.norm_to_rad(0.5)
+            for g_idx in joint_map.gripper.all_ucx_indices:
+                q0[g_idx] = g_init
         transport = MockUcxTransport(
             q0,
             v_max,
             a_max,
             joint_names=joint_map.ucx_joint_names,
-            gripper_index=joint_map.gripper.ucx_index if joint_map.gripper is not None else None,
+            gripper_indices=joint_map.gripper.all_ucx_indices if joint_map.gripper is not None else (),
+            wheel_indices=joint_map.wheel_indices,
             mono_ns=mono_ns,
             enable_camera=publish_camera,
         )
@@ -238,6 +241,10 @@ def build_node_from_env(
         connect_timeout = float(env.get("ISAAC_CONNECT_TIMEOUT_S") or "30.0")
         settle_s = float(env.get("ISAAC_CONNECT_SETTLE_S") or "0.5")
         drain_camera = (env.get("ISAAC_DRAIN_CAMERA") or "1").strip() != "0"
+        default_mobile = "1" if joint_map.wheel_indices is not None else "0"
+        drain_wrist_camera = (env.get("ISAAC_DRAIN_WRIST_CAMERA") or default_mobile).strip() == "1"
+        drain_odometry = (env.get("ISAAC_DRAIN_ODOMETRY") or default_mobile).strip() == "1"
+        drain_imu = (env.get("ISAAC_DRAIN_IMU") or default_mobile).strip() == "1"
         ki_init = float(env.get("ISAAC_GRAVITY_TRIM_KI") or "3.0")
         trim_max_init = float(env.get("ISAAC_GRAVITY_TRIM_MAX") or "0.05")
         transport = UcxTransport(
@@ -246,6 +253,10 @@ def build_node_from_env(
             num_joints=joint_map.num_ucx_joints,
             enable_camera=publish_camera,
             drain_camera=drain_camera,
+            enable_wrist_camera=False,
+            drain_wrist_camera=drain_wrist_camera,
+            drain_odometry=drain_odometry,
+            drain_imu=drain_imu,
             connect_timeout_s=connect_timeout,
             settle_s=settle_s,
             initial_hold_ki=ki_init,

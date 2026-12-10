@@ -9,6 +9,7 @@ requires:
 provides:
   arms:
     so101: arms/so101.arm.yaml
+    b601_rs: arms/b601_rs.arm.yaml
   adapters:
     so101_isaac_fake:
       arm: so101
@@ -49,6 +50,45 @@ provides:
       outputs:
         - camera_rgb
         - sim_clock
+    b601_isaac_fake:
+      arm: b601_rs
+      kind: fake
+      mode: setpoint
+      module: dora_isaac_sim_ucx.node
+      end_effector:
+        kind: gripper
+      env:
+        ISAAC_UCX_TRANSPORT: "mock"
+        ISAAC_JOINT_MAP: "@PKG@/scenes/tracer_b601_joint_map.yaml"
+        ISAAC_END_EFFECTOR: "gripper"
+        ISAAC_INITIAL_POSE: "home"
+      inputs:
+        tick: dora/timer/millis/20
+    b601_isaac_sim:
+      arm: b601_rs
+      kind: sim
+      mode: setpoint
+      module: dora_isaac_sim_ucx.node
+      model: scenes/tracer_b601_joint_map.yaml
+      end_effector:
+        kind: gripper
+      env:
+        ISAAC_UCX_TRANSPORT: "ucx"
+        ISAAC_UCX_HOST: "127.0.0.1"
+        ISAAC_UCX_PORT: "50008"
+        ISAAC_JOINT_MAP: "@PKG@/scenes/tracer_b601_joint_map.yaml"
+        ISAAC_END_EFFECTOR: "gripper"
+        ISAAC_CONNECT_TIMEOUT_S: "30.0"
+        ISAAC_CONNECT_SETTLE_S: "4.0"
+        ISAAC_GRAVITY_TRIM_KI: "0.0"
+        ISAAC_GRAVITY_TRIM_MAX: "0.02"
+        ISAAC_PUBLISH_CAMERA: "0"
+        ISAAC_PUBLISH_CLOCK: "0"
+      inputs:
+        tick: dora/timer/millis/20
+      outputs:
+        - camera_rgb
+        - sim_clock
   apps:
     print_state:
       path: apps/print_state.py
@@ -65,4 +105,10 @@ provides:
       app: named_poses
     so101_isaac_sim:
       adapter: so101_isaac_sim
+      app: named_poses
+    b601_isaac_fake:
+      adapter: b601_isaac_fake
+      app: named_poses
+    b601_isaac_sim:
+      adapter: b601_isaac_sim
       app: named_poses

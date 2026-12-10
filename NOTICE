@@ -14,3 +14,5 @@ Third-Party Notices:
 - SO-101 kinematic description (`arms/so101.arm.yaml`) and example apps
   (`apps/print_state.py`, `apps/named_poses.py`) are derived from
   `dora-moveit-arms` and TheRobotStudio SO-ARM100 (`Apache-2.0`).
+- ReBot B601-RS kinematic description (`arms/b601_rs.arm.yaml`) is derived from
+  `rebot-b601-rs-dora-node` (`Apache-2.0`).

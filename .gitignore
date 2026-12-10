@@ -10,3 +10,4 @@ conformance/
 flows/
 docs/superpowers/
 .isaac-sim-cache/
+scenes/generated/

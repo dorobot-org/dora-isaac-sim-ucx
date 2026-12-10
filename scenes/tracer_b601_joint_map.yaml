@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# PhysX articulation DOF mapping for Tracer Mini + ReBot B601-RS + dual-finger parallel gripper
+# in Isaac Sim 6.2+ (verified from scenes/generated/tracer_b601_ucx.meta.json).
+ucx_joint_names:
+  - fl_wheel_joint
+  - fr_wheel_joint
+  - rl_wheel_joint
+  - rr_wheel_joint
+  - joint1
+  - joint2
+  - joint3
+  - joint4
+  - joint5
+  - joint6
+  - gripper_joint1
+  - gripper_joint2
+
+wheels:
+  - fl_wheel_joint
+  - fr_wheel_joint
+  - rl_wheel_joint
+  - rr_wheel_joint
+
+chains:
+  main:
+    - joint1
+    - joint2
+    - joint3
+    - joint4
+    - joint5
+    - joint6
+
+gripper:
+  joint: gripper_joint1
+  mimic_joints:
+    - gripper_joint2
+  closed_rad: 0.0
+  open_rad: 0.045

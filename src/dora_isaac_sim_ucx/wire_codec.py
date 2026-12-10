@@ -35,7 +35,9 @@ TAG_JOINT_STATE: int = 0xE2E1A077
 TAG_JOINT_COMMAND: int = 0x3AD708D3
 TAG_TIME: int = 0xB1EBCEDF
 TAG_IMAGE: int = 0x1018C86B
+TAG_IMAGE_WRIST: int = fnv1a_32("isaac.Image.wrist")
 TAG_IMU: int = 0x59EFB15F
+TAG_ODOMETRY: int = fnv1a_32("isaac.Odometry")
 
 JOINT_COMMAND_FILE_ID: bytes = b"IJCM"
 
@@ -152,6 +154,31 @@ class WireImageMeta:
             return self.tensor.nbytes
         ch, bpp = IMAGE_ENCODING_CHANNELS_BPP.get(self.encoding_id, (3, 1))
         return max(0, self.width) * max(0, self.height) * ch * bpp
+
+
+@dataclass(frozen=True)
+class WireOdometry:
+    timestamp_ns: int
+    frame_id: str
+    position: np.ndarray  # float32 (3,) x,y,z relative to start
+    orientation_wxyz: np.ndarray  # float32 (4,) w,x,y,z as encoded by OgnUCXPublishOdometry
+    linear_velocity: np.ndarray  # float32 (3,) x,y,z body frame
+    angular_velocity: np.ndarray  # float32 (3,) x,y,z body frame
+
+    @property
+    def orientation_xyzw(self) -> Tuple[float, float, float, float]:
+        q = self.orientation_wxyz
+        return (float(q[1]), float(q[2]), float(q[3]), float(q[0]))
+
+
+@dataclass(frozen=True)
+class WireImu:
+    timestamp_ns: int
+    frame_id: str
+    orientation_xyzw: np.ndarray  # float32 (4,) x,y,z,w
+    angular_velocity: np.ndarray  # float32 (3,) rad/s
+    linear_acceleration: np.ndarray  # float32 (3,) m/s^2
+    flags: int = 0
 
 
 # ------------------------------------------------------------------ helpers
@@ -519,3 +546,195 @@ def decode_image_meta(buf: bytes | bytearray | memoryview) -> WireImageMeta:
         encoding=IMAGE_ENCODING_NAMES.get(enc_id, f"unknown({enc_id})"),
         tensor=tensor,
     )
+
+
+def _subtable(tbl: Table, vtable_offset: int) -> Optional[Table]:
+    o = tbl.Offset(vtable_offset)
+    if o == 0:
+        return None
+    pos = tbl.Indirect(o + tbl.Pos)
+    return Table(tbl.Bytes, pos)
+
+
+def decode_odometry(buf: bytes | bytearray | memoryview) -> WireOdometry:
+    """Decode Isaac Sim 6.2 ``isaac.Odometry`` FlatBuffer."""
+    tbl = _root_table(buf)
+    ts_ns, frame_id = _read_header(tbl, 4)
+
+    pos = np.zeros(3, dtype="<f4")
+    ori = np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4")
+    pose_cov = _subtable(tbl, 6)
+    if pose_cov is not None:
+        pose = _subtable(pose_cov, 4)
+        if pose is not None:
+            p = _read_f32_tensor(pose, 4, required=False)
+            if p.size >= 3:
+                pos = p[:3].copy()
+            q = _read_f32_tensor(pose, 6, required=False)
+            if q.size >= 4:
+                ori = q[:4].copy()
+
+    lin = np.zeros(3, dtype="<f4")
+    ang = np.zeros(3, dtype="<f4")
+    twist_cov = _subtable(tbl, 8)
+    if twist_cov is not None:
+        twist = _subtable(twist_cov, 4)
+        if twist is not None:
+            lv = _read_f32_tensor(twist, 4, required=False)
+            if lv.size >= 3:
+                lin = lv[:3].copy()
+            av = _read_f32_tensor(twist, 6, required=False)
+            if av.size >= 3:
+                ang = av[:3].copy()
+
+    return WireOdometry(
+        timestamp_ns=ts_ns,
+        frame_id=frame_id,
+        position=pos,
+        orientation_wxyz=ori,
+        linear_velocity=lin,
+        angular_velocity=ang,
+    )
+
+
+def encode_odometry(
+    position: Sequence[float] | np.ndarray,
+    orientation_wxyz: Sequence[float] | np.ndarray,
+    linear_velocity: Sequence[float] | np.ndarray,
+    angular_velocity: Sequence[float] | np.ndarray,
+    timestamp_ns: int,
+    *,
+    frame_id: str = "",
+) -> bytes:
+    """Encode Isaac Sim 6.2 ``isaac.Odometry`` FlatBuffer."""
+    builder = flatbuffers.Builder(512)
+    header_off = _build_header(builder, timestamp_ns, frame_id)
+
+    pos_t = _build_f32_tensor(builder, np.ascontiguousarray(position, dtype="<f4")[:3])
+    ori_t = _build_f32_tensor(builder, np.ascontiguousarray(orientation_wxyz, dtype="<f4")[:4])
+    builder.StartObject(2)
+    builder.PrependUOffsetTRelativeSlot(0, pos_t, 0)
+    builder.PrependUOffsetTRelativeSlot(1, ori_t, 0)
+    pose_off = builder.EndObject()
+
+    builder.StartObject(2)
+    builder.PrependUOffsetTRelativeSlot(0, pose_off, 0)
+    pose_cov_off = builder.EndObject()
+
+    lin_t = _build_f32_tensor(builder, np.ascontiguousarray(linear_velocity, dtype="<f4")[:3])
+    ang_t = _build_f32_tensor(builder, np.ascontiguousarray(angular_velocity, dtype="<f4")[:3])
+    builder.StartObject(2)
+    builder.PrependUOffsetTRelativeSlot(0, lin_t, 0)
+    builder.PrependUOffsetTRelativeSlot(1, ang_t, 0)
+    twist_off = builder.EndObject()
+
+    builder.StartObject(2)
+    builder.PrependUOffsetTRelativeSlot(0, twist_off, 0)
+    twist_cov_off = builder.EndObject()
+
+    builder.StartObject(3)
+    builder.PrependUOffsetTRelativeSlot(0, header_off, 0)
+    builder.PrependUOffsetTRelativeSlot(1, pose_cov_off, 0)
+    builder.PrependUOffsetTRelativeSlot(2, twist_cov_off, 0)
+    root = builder.EndObject()
+    builder.Finish(root)
+    return bytes(builder.Output())
+
+
+def decode_imu(buf: bytes | bytearray | memoryview) -> WireImu:
+    """Decode Isaac Sim 6.2 ``holoscan.schema.Imu`` FlatBuffer."""
+    tbl = _root_table(buf)
+    ts_ns, frame_id = _read_header(tbl, 4)
+
+    ori = np.array([0.0, 0.0, 0.0, 1.0], dtype="<f4")
+    o_ori = tbl.Offset(6)
+    if o_ori != 0:
+        p = o_ori + tbl.Pos
+        ori = np.array(
+            [
+                tbl.Get(N.Float32Flags, p + 0),
+                tbl.Get(N.Float32Flags, p + 4),
+                tbl.Get(N.Float32Flags, p + 8),
+                tbl.Get(N.Float32Flags, p + 12),
+            ],
+            dtype="<f4",
+        )
+
+    ang = np.zeros(3, dtype="<f4")
+    o_ang = tbl.Offset(8)
+    if o_ang != 0:
+        p = o_ang + tbl.Pos
+        ang = np.array(
+            [
+                tbl.Get(N.Float32Flags, p + 0),
+                tbl.Get(N.Float32Flags, p + 4),
+                tbl.Get(N.Float32Flags, p + 8),
+            ],
+            dtype="<f4",
+        )
+
+    acc = np.zeros(3, dtype="<f4")
+    o_acc = tbl.Offset(10)
+    if o_acc != 0:
+        p = o_acc + tbl.Pos
+        acc = np.array(
+            [
+                tbl.Get(N.Float32Flags, p + 0),
+                tbl.Get(N.Float32Flags, p + 4),
+                tbl.Get(N.Float32Flags, p + 8),
+            ],
+            dtype="<f4",
+        )
+
+    o_flags = tbl.Offset(12)
+    flags = int(tbl.Get(N.Uint8Flags, o_flags + tbl.Pos)) if o_flags != 0 else 0
+
+    return WireImu(
+        timestamp_ns=ts_ns,
+        frame_id=frame_id,
+        orientation_xyzw=ori,
+        angular_velocity=ang,
+        linear_acceleration=acc,
+        flags=flags,
+    )
+
+
+def encode_imu(
+    orientation_xyzw: Sequence[float] | np.ndarray,
+    angular_velocity: Sequence[float] | np.ndarray,
+    linear_acceleration: Sequence[float] | np.ndarray,
+    timestamp_ns: int,
+    *,
+    frame_id: str = "base_link",
+    flags: int = 1,
+) -> bytes:
+    """Encode Isaac Sim 6.2 ``holoscan.schema.Imu`` FlatBuffer."""
+    builder = flatbuffers.Builder(256)
+    header_off = _build_header(builder, timestamp_ns, frame_id)
+
+    builder.StartObject(8)
+    builder.PrependUOffsetTRelativeSlot(0, header_off, 0)
+
+    builder.Prep(4, 16)
+    builder.PrependFloat32(float(orientation_xyzw[3]))
+    builder.PrependFloat32(float(orientation_xyzw[2]))
+    builder.PrependFloat32(float(orientation_xyzw[1]))
+    builder.PrependFloat32(float(orientation_xyzw[0]))
+    builder.Slot(1)
+
+    builder.Prep(4, 12)
+    builder.PrependFloat32(float(angular_velocity[2]))
+    builder.PrependFloat32(float(angular_velocity[1]))
+    builder.PrependFloat32(float(angular_velocity[0]))
+    builder.Slot(2)
+
+    builder.Prep(4, 12)
+    builder.PrependFloat32(float(linear_acceleration[2]))
+    builder.PrependFloat32(float(linear_acceleration[1]))
+    builder.PrependFloat32(float(linear_acceleration[0]))
+    builder.Slot(3)
+
+    builder.PrependUint8Slot(4, int(flags) & 0xFF, 0)
+    root = builder.EndObject()
+    builder.Finish(root)
+    return bytes(builder.Output())

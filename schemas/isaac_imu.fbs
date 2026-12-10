@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+// Minimal wire-compatible FlatBuffers schema for Isaac Sim 6.2+ UCXPublishImu.
+
+include "isaac_header.fbs";
+
+namespace holoscan.schema;
+
+struct Quaternionf {
+  x: float;
+  y: float;
+  z: float;
+  w: float;
+}
+
+struct Vector3f {
+  x: float;
+  y: float;
+  z: float;
+}
+
+table Imu {
+  header: Header;
+  orientation: Quaternionf;
+  angular_velocity: Vector3f;
+  linear_acceleration: Vector3f;
+  flags: ubyte;
+}
+
+root_type Imu;

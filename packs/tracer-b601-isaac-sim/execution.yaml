@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# Simulation-only robot-exec/2 combined mobile-manipulator execution profile
+# (base + arm + gripper) for arp-sdk robot-gateway backed by dora-isaac-sim-ucx
+# and NVIDIA Isaac Sim 6.2+ on loopback. No values authorize physical motion.
+robot_id: tracer-b601-isaac-sim
+definition_version: "2"
+simulation: true
+versions:
+  schema: robot-exec/2
+  core: 0.2.0
+  package: tracer-b601-isaac-sim/1
+interlocks:
+  arm_requires_still_base: true
+  base_requires_stowed_arm: false
+components:
+  - resource: base
+    kind: mobile_base
+    provider: nav-exec/2
+    capabilities:
+      api: nav_api
+      min_version: [1, 5]
+      component_robot: tracer_mini
+    frames:
+      base: base_footprint
+      map: map
+    limits:
+      linear_speed_m_s: 0.8
+      reverse_speed_m_s: 0.4
+      angular_speed_rad_s: 1.2
+    endpoint:
+      host: 127.0.0.1
+      port: 12001
+      timeout_s: 0.5
+      token_env: ISAAC_SIM_NAV_EXEC_TOKEN
+    stop_evidence:
+      simulated: true
+      linear_speed_m_s: 0.02
+      angular_speed_rad_s: 0.05
+      window_ns: 200000000
+      max_gap_ns: 100000000
+      max_age_ns: 500000000
+  - resource: arm
+    kind: arm
+    provider: arm-exec/2
+    capabilities:
+      api: arm_api
+      min_version: [1, 0]
+      digest: bb471c91174e7f90aad1425f8820d92f2e2c542598c93848bd76ad9f70957319
+      component_robot: b601_rs
+    frames:
+      base: arm_base
+    endpoint:
+      host: 127.0.0.1
+      port: 12101
+      timeout_s: 0.5
+      token_env: ISAAC_SIM_ARM_EXEC_TOKEN
+    stop_evidence:
+      simulated: true
+      stillness_rad: 0.015
+      window_ns: 200000000
+      max_gap_ns: 100000000
+      max_age_ns: 500000000
+    execution:
+      simulated: true
+      health_ttl_ns: 2000000000
+      lease_ttl_ns: 5000000000
+      renewal_period_ns: 500000000
+      rearm_budgets_ns:
+        adapter: 500000000
+        relay: 500000000
+        provider: 1000000000
+  - resource: gripper
+    kind: gripper
+    provider: arm-exec/2

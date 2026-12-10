@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+// Minimal wire-compatible FlatBuffers schema for Isaac Sim 6.2+ UCXPublishOdometry.
+
+include "isaac_header.fbs";
+include "tensor.fbs";
+
+namespace isaac;
+
+table Pose {
+  position: holoscan.schema.Tensor;     // float32 [3] (x, y, z)
+  orientation: holoscan.schema.Tensor;  // float32 [4] (w, x, y, z)
+}
+
+table PoseWithCovariance {
+  pose: Pose;
+  covariance: [float];
+}
+
+table Twist {
+  linear: holoscan.schema.Tensor;       // float32 [3] (x, y, z) body frame
+  angular: holoscan.schema.Tensor;      // float32 [3] (x, y, z) body frame
+}
+
+table TwistWithCovariance {
+  twist: Twist;
+  covariance: [float];
+}
+
+table Odometry {
+  header: holoscan.schema.Header;
+  pose: PoseWithCovariance;
+  twist: TwistWithCovariance;
+}
+
+root_type Odometry;

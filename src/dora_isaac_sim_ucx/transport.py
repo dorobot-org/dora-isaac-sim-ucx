@@ -18,27 +18,38 @@ Design invariants:
 
 from __future__ import annotations
 
+import collections
+import json
 import math
 import os
+import socket
+import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 
 from dora_isaac_sim_ucx.wire_codec import (
     TAG_IMAGE,
+    TAG_IMAGE_WRIST,
+    TAG_IMU,
     TAG_JOINT_COMMAND,
     TAG_JOINT_STATE,
+    TAG_ODOMETRY,
     TAG_TIME,
     WireDecodeError,
     decode_image_meta,
+    decode_imu,
     decode_joint_command,
     decode_joint_state,
+    decode_odometry,
     decode_time,
+    encode_imu,
     encode_joint_command,
     encode_joint_state,
+    encode_odometry,
     encode_time,
 )
 
@@ -61,6 +72,27 @@ class CameraFrame:
     sim_time_ns: int
     read_mono_ns: int
     data: bytes
+
+
+@dataclass(frozen=True)
+class OdometrySample:
+    position: np.ndarray  # float64 (3,)
+    orientation_xyzw: Tuple[float, float, float, float]
+    linear_velocity: np.ndarray  # float64 (3,) body frame
+    angular_velocity: np.ndarray  # float64 (3,) body frame
+    sim_time_ns: int
+    read_mono_ns: int
+
+
+@dataclass(frozen=True)
+class ImuSample:
+    orientation_xyzw: Tuple[float, float, float, float]
+    angular_velocity: np.ndarray  # float64 (3,) rad/s
+    linear_acceleration: np.ndarray  # float64 (3,) m/s^2
+    flags: int
+    sim_time_ns: int
+    read_mono_ns: int
+    frame_id: str = "base_link"
 
 
 class SimTransport(Protocol):
@@ -90,6 +122,10 @@ class UcxTransport:
         num_joints: int = 6,
         enable_camera: bool = False,
         drain_camera: bool = True,
+        enable_wrist_camera: bool = False,
+        drain_wrist_camera: bool = False,
+        drain_odometry: bool = False,
+        drain_imu: bool = False,
         connect_timeout_s: float = 30.0,
         connect_retry_s: float = 0.5,
         settle_s: float = 0.5,
@@ -102,6 +138,10 @@ class UcxTransport:
         self._num_joints = int(num_joints)
         self.enable_camera = bool(enable_camera)
         self.drain_camera = bool(drain_camera or enable_camera)
+        self.enable_wrist_camera = bool(enable_wrist_camera)
+        self.drain_wrist_camera = bool(drain_wrist_camera or enable_wrist_camera)
+        self.drain_odometry = bool(drain_odometry)
+        self.drain_imu = bool(drain_imu)
         self.connect_timeout_s = float(connect_timeout_s)
         self.connect_retry_s = float(connect_retry_s)
         self.settle_s = max(0.0, float(settle_s))
@@ -115,6 +155,9 @@ class UcxTransport:
         self._latest_sample: Optional[JointSample] = None
         self._latest_sim_time_ns: int = 0
         self._latest_camera: Optional[CameraFrame] = None
+        self._latest_wrist_camera: Optional[CameraFrame] = None
+        self._latest_odometry: Optional[OdometrySample] = None
+        self._latest_imu: Optional[ImuSample] = None
         self._cmd_pos: Optional[np.ndarray] = None
         self._cmd_vel: Optional[np.ndarray] = None
         self._fault: Optional[str] = None
@@ -137,7 +180,8 @@ class UcxTransport:
     def start(self) -> None:
         # Must be set before loading libucp / creating UCXContext.
         os.environ.setdefault("UCX_CM_USE_ALL_DEVICES", "n")
-        os.environ.setdefault("UCX_TLS", "tcp,cuda_copy,self" if self.drain_camera else "tcp,self")
+        need_cuda_copy = self.drain_camera or self.drain_wrist_camera
+        os.environ.setdefault("UCX_TLS", "tcp,cuda_copy,self" if need_cuda_copy else "tcp,self")
         os.environ.setdefault("UCX_NET_DEVICES", "all")
 
         import rmm  # noqa: PLC0415
@@ -192,7 +236,7 @@ class UcxTransport:
         # transitioning to Dora control changes the UCX target by 0.0 rad.
         hold_ref = first.position.copy()
         t0_sim_ns = first.sim_time_ns
-        min_sim_ns = 500_000_000  # 0.50 s of physics time for gravity sag convergence
+        min_sim_ns = 750_000_000  # 0.75 s of physics time for floor touchdown & gravity settle
         self.set_command(hold_ref)
         t_end = time.monotonic() + max(self.settle_s, 2.0)
         while time.monotonic() < t_end and not self._stop_evt.is_set():
@@ -222,14 +266,27 @@ class UcxTransport:
 
         js_buf = np.empty(65536, dtype=np.uint8)
         time_buf = np.empty(4096, dtype=np.uint8)
+        odom_buf = np.empty(16384, dtype=np.uint8) if self.drain_odometry else None
+        imu_buf = np.empty(8192, dtype=np.uint8) if self.drain_imu else None
         img_meta_buf = np.empty(65536, dtype=np.uint8)
         img_gpu_buf = rmm.DeviceBuffer(size=640 * 480 * 4) if self.drain_camera else None
+        wimg_meta_buf = np.empty(65536, dtype=np.uint8) if self.drain_wrist_camera else None
+        wimg_gpu_buf = rmm.DeviceBuffer(size=640 * 480 * 4) if self.drain_wrist_camera else None
 
         js_req = ep.tag_recv(Array(js_buf), lib.UCXXTag(TAG_JOINT_STATE))
         time_req = ep.tag_recv(Array(time_buf), lib.UCXXTag(TAG_TIME))
+        odom_req = ep.tag_recv(Array(odom_buf), lib.UCXXTag(TAG_ODOMETRY)) if odom_buf is not None else None
+        imu_req = ep.tag_recv(Array(imu_buf), lib.UCXXTag(TAG_IMU)) if imu_buf is not None else None
         img_meta_req = ep.tag_recv(Array(img_meta_buf), lib.UCXXTag(TAG_IMAGE)) if self.drain_camera else None
         img_tensor_req = None
         pending_img_meta = None
+        wimg_meta_req = (
+            ep.tag_recv(Array(wimg_meta_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
+            if (self.drain_wrist_camera and wimg_meta_buf is not None)
+            else None
+        )
+        wimg_tensor_req = None
+        pending_wimg_meta = None
         inflight_sends = []
 
         try:
@@ -290,6 +347,43 @@ class UcxTransport:
                         pass
                     time_req = ep.tag_recv(Array(time_buf), lib.UCXXTag(TAG_TIME))
 
+                if odom_req is not None and odom_buf is not None and odom_req.completed:
+                    odom_req.check_error()
+                    try:
+                        wo = decode_odometry(odom_buf.tobytes())
+                        osample = OdometrySample(
+                            position=wo.position.astype(np.float64),
+                            orientation_xyzw=wo.orientation_xyzw,
+                            linear_velocity=wo.linear_velocity.astype(np.float64),
+                            angular_velocity=wo.angular_velocity.astype(np.float64),
+                            sim_time_ns=wo.timestamp_ns,
+                            read_mono_ns=self._mono_ns(),
+                        )
+                        with self._lock:
+                            self._latest_odometry = osample
+                    except WireDecodeError:
+                        pass
+                    odom_req = ep.tag_recv(Array(odom_buf), lib.UCXXTag(TAG_ODOMETRY))
+
+                if imu_req is not None and imu_buf is not None and imu_req.completed:
+                    imu_req.check_error()
+                    try:
+                        wi = decode_imu(imu_buf.tobytes())
+                        isample = ImuSample(
+                            orientation_xyzw=tuple(float(x) for x in wi.orientation_xyzw),
+                            angular_velocity=wi.angular_velocity.astype(np.float64),
+                            linear_acceleration=wi.linear_acceleration.astype(np.float64),
+                            flags=wi.flags,
+                            sim_time_ns=wi.timestamp_ns,
+                            read_mono_ns=self._mono_ns(),
+                            frame_id=wi.frame_id or "base_link",
+                        )
+                        with self._lock:
+                            self._latest_imu = isample
+                    except WireDecodeError:
+                        pass
+                    imu_req = ep.tag_recv(Array(imu_buf), lib.UCXXTag(TAG_IMU))
+
                 if self.drain_camera and img_meta_req is not None:
                     if img_tensor_req is None and img_meta_req.completed:
                         img_meta_req.check_error()
@@ -320,6 +414,36 @@ class UcxTransport:
                         pending_img_meta = None
                         img_meta_req = ep.tag_recv(Array(img_meta_buf), lib.UCXXTag(TAG_IMAGE))
 
+                if self.drain_wrist_camera and wimg_meta_req is not None and wimg_meta_buf is not None:
+                    if wimg_tensor_req is None and wimg_meta_req.completed:
+                        wimg_meta_req.check_error()
+                        try:
+                            pending_wimg_meta = decode_image_meta(wimg_meta_buf.tobytes())
+                            nbytes = pending_wimg_meta.expected_bytes
+                            if wimg_gpu_buf is None or nbytes > wimg_gpu_buf.size:
+                                wimg_gpu_buf = rmm.DeviceBuffer(size=max(nbytes, 1))
+                            wimg_tensor_req = ep.tag_recv(Array(wimg_gpu_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
+                        except WireDecodeError:
+                            wimg_meta_req = ep.tag_recv(Array(wimg_meta_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
+                    elif wimg_tensor_req is not None and wimg_tensor_req.completed:
+                        wimg_tensor_req.check_error()
+                        if self.enable_wrist_camera and pending_wimg_meta is not None and wimg_gpu_buf is not None:
+                            read_ns = self._mono_ns()
+                            host_raw = bytes(wimg_gpu_buf.copy_to_host()[: pending_wimg_meta.expected_bytes])
+                            frame = CameraFrame(
+                                width=pending_wimg_meta.width,
+                                height=pending_wimg_meta.height,
+                                encoding=pending_wimg_meta.encoding,
+                                sim_time_ns=pending_wimg_meta.timestamp_ns,
+                                read_mono_ns=read_ns,
+                                data=host_raw,
+                            )
+                            with self._lock:
+                                self._latest_wrist_camera = frame
+                        wimg_tensor_req = None
+                        pending_wimg_meta = None
+                        wimg_meta_req = ep.tag_recv(Array(wimg_meta_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
+
                 time.sleep(0.0005)
         except Exception as exc:  # noqa: BLE001
             if not self._stop_evt.is_set():
@@ -347,6 +471,20 @@ class UcxTransport:
             frame = self._latest_camera
             self._latest_camera = None
             return frame
+
+    def pop_wrist_camera_frame(self) -> Optional[CameraFrame]:
+        with self._lock:
+            frame = self._latest_wrist_camera
+            self._latest_wrist_camera = None
+            return frame
+
+    def latest_odometry(self) -> Optional[OdometrySample]:
+        with self._lock:
+            return self._latest_odometry
+
+    def latest_imu(self) -> Optional[ImuSample]:
+        with self._lock:
+            return self._latest_imu
 
     def fault_reason(self) -> Optional[str]:
         with self._lock:
@@ -395,6 +533,10 @@ class MockUcxTransport:
         *,
         joint_names: Sequence[str] = (),
         gripper_index: Optional[int] = None,
+        gripper_indices: Sequence[int] = (),
+        wheel_indices: Optional[Tuple[int, int, int, int]] = None,
+        wheel_radius_m: float = 0.065,
+        track_width_m: float = 0.2624,
         gripper_tau_s: float = 0.15,
         mono_ns: Callable[[], int] = time.monotonic_ns,
         sim_dt: float = 0.005,
@@ -405,7 +547,14 @@ class MockUcxTransport:
         self._v_max = np.asarray(max_velocity, dtype=np.float64).copy()
         self._a_max = np.asarray(max_acceleration, dtype=np.float64).copy()
         self._names = tuple(joint_names)
-        self._gripper_index = gripper_index
+        g_set = set(int(i) for i in gripper_indices)
+        if gripper_index is not None:
+            g_set.add(int(gripper_index))
+        self._gripper_indices = frozenset(g_set)
+        self._wheel_indices = tuple(int(i) for i in wheel_indices) if wheel_indices is not None else None
+        self._wheel_index_set = frozenset(self._wheel_indices) if self._wheel_indices is not None else frozenset()
+        self._wheel_radius_m = float(wheel_radius_m)
+        self._track_width_m = float(track_width_m)
         self._gripper_tau_s = float(gripper_tau_s)
         self._mono_ns = mono_ns
         self._sim_dt = float(sim_dt)
@@ -415,6 +564,12 @@ class MockUcxTransport:
         self._cmd_wire: bytes = encode_joint_command(self._q, 0)
         self._latest_sample: Optional[JointSample] = None
         self._latest_camera: Optional[CameraFrame] = None
+        self._latest_wrist_camera: Optional[CameraFrame] = None
+        self._latest_odometry: Optional[OdometrySample] = None
+        self._latest_imu: Optional[ImuSample] = None
+        self._base_x: float = 0.0
+        self._base_y: float = 0.0
+        self._base_yaw: float = 0.0
         self._fault: Optional[str] = None
         self._debt: float = 0.0
         self._frame_seq: int = 0
@@ -444,8 +599,14 @@ class MockUcxTransport:
     def _step_physics(self, h: float) -> None:
         cmd = decode_joint_command(self._cmd_wire)
         target = cmd.position.astype(np.float64)
+        vel_target = cmd.velocity.astype(np.float64)
         for i in range(self._q.size):
-            if self._gripper_index is not None and i == self._gripper_index:
+            if i in self._wheel_index_set:
+                # First-order velocity-driven wheel actuator
+                alpha = 1.0 - math.exp(-h / 0.04)
+                self._v[i] = self._v[i] + (vel_target[i] - self._v[i]) * alpha
+                self._q[i] += self._v[i] * h
+            elif i in self._gripper_indices:
                 alpha = 1.0 - math.exp(-h / max(self._gripper_tau_s, 1e-3))
                 prev_q = self._q[i]
                 self._q[i] = prev_q + (target[i] - prev_q) * alpha
@@ -465,6 +626,16 @@ class MockUcxTransport:
                     dv = max(-servo_a * h, min(servo_a * h, v_des - self._v[i]))
                     self._v[i] = max(-self._v_max[i], min(self._v_max[i], self._v[i] + dv))
                     self._q[i] += self._v[i] * h
+        if self._wheel_indices is not None:
+            fl, fr, rl, rr = self._wheel_indices
+            v_l = 0.5 * (self._v[fl] + self._v[rl]) * self._wheel_radius_m
+            v_r = 0.5 * (self._v[fr] + self._v[rr]) * self._wheel_radius_m
+            v_x = 0.5 * (v_l + v_r)
+            w_z = (v_r - v_l) / self._track_width_m
+            mid_yaw = self._base_yaw + 0.5 * w_z * h
+            self._base_x += v_x * math.cos(mid_yaw) * h
+            self._base_y += v_x * math.sin(mid_yaw) * h
+            self._base_yaw = math.atan2(math.sin(self._base_yaw + w_z * h), math.cos(self._base_yaw + w_z * h))
         self._sim_time_ns += int(round(h * 1e9))
 
     def _publish_wire_state(self) -> None:
@@ -487,6 +658,46 @@ class MockUcxTransport:
             read_mono_ns=self._mono_ns(),
             names=wire.names,
         )
+        if self._wheel_indices is not None:
+            fl, fr, rl, rr = self._wheel_indices
+            v_l = 0.5 * (self._v[fl] + self._v[rl]) * self._wheel_radius_m
+            v_r = 0.5 * (self._v[fr] + self._v[rr]) * self._wheel_radius_m
+            v_x = 0.5 * (v_l + v_r)
+            w_z = (v_r - v_l) / self._track_width_m
+            half = 0.5 * self._base_yaw
+            qw, qz = math.cos(half), math.sin(half)
+            odom_raw = encode_odometry(
+                [self._base_x, self._base_y, 0.0],
+                [qw, 0.0, 0.0, qz],
+                [v_x, 0.0, 0.0],
+                [0.0, 0.0, w_z],
+                self._sim_time_ns,
+            )
+            wo = decode_odometry(odom_raw)
+            self._latest_odometry = OdometrySample(
+                position=wo.position.astype(np.float64),
+                orientation_xyzw=wo.orientation_xyzw,
+                linear_velocity=wo.linear_velocity.astype(np.float64),
+                angular_velocity=wo.angular_velocity.astype(np.float64),
+                sim_time_ns=wo.timestamp_ns,
+                read_mono_ns=self._latest_sample.read_mono_ns,
+            )
+            imu_raw = encode_imu(
+                [0.0, 0.0, qz, qw],
+                [0.0, 0.0, w_z],
+                [0.0, 0.0, 9.81],
+                self._sim_time_ns,
+            )
+            wi = decode_imu(imu_raw)
+            self._latest_imu = ImuSample(
+                orientation_xyzw=tuple(float(x) for x in wi.orientation_xyzw),
+                angular_velocity=wi.angular_velocity.astype(np.float64),
+                linear_acceleration=wi.linear_acceleration.astype(np.float64),
+                flags=wi.flags,
+                sim_time_ns=wi.timestamp_ns,
+                read_mono_ns=self._latest_sample.read_mono_ns,
+                frame_id=wi.frame_id,
+            )
         if self._enable_camera:
             self._frame_seq += 1
             self._latest_camera = CameraFrame(
@@ -496,6 +707,14 @@ class MockUcxTransport:
                 sim_time_ns=wire.timestamp_ns,
                 read_mono_ns=self._latest_sample.read_mono_ns,
                 data=bytes([self._frame_seq % 256]) * (64 * 48 * 3),
+            )
+            self._latest_wrist_camera = CameraFrame(
+                width=64,
+                height=48,
+                encoding="rgb8",
+                sim_time_ns=wire.timestamp_ns,
+                read_mono_ns=self._latest_sample.read_mono_ns,
+                data=bytes([(self._frame_seq * 3) % 256]) * (64 * 48 * 3),
             )
 
     def step_if_sync(self, dt_s: float) -> None:
@@ -517,8 +736,130 @@ class MockUcxTransport:
         self._latest_camera = None
         return f
 
+    def pop_wrist_camera_frame(self) -> Optional[CameraFrame]:
+        f = self._latest_wrist_camera
+        self._latest_wrist_camera = None
+        return f
+
+    def latest_odometry(self) -> Optional[OdometrySample]:
+        return self._latest_odometry
+
+    def latest_imu(self) -> Optional[ImuSample]:
+        return self._latest_imu
+
     def fault_reason(self) -> Optional[str]:
         return self._fault
 
     def close(self) -> None:
         return
+
+
+# ------------------------------------------------------------------ UDP sidecar receiver
+
+
+_XYZI_CHUNK_HDR = struct.Struct("<4sIHH")
+
+
+class SidecarUdpReceiver:
+    """Receives RTX LiDAR (``cloud.XYZI/v1``), ``sim.truth``, and ``DPT1`` TF over loopback UDP."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 50009) -> None:
+        self.host = host
+        self.port = int(port)
+        self._sock: Optional[socket.socket] = None
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._latest_truth: Optional[Dict[str, Any]] = None
+        self._latest_cloud_xyzi: Optional[bytes] = None
+        self._dpt1_queue: collections.deque[bytes] = collections.deque(maxlen=64)
+        self._pending_seq: int = -1
+        self._pending_total: int = 0
+        self._pending_chunks: Dict[int, bytes] = {}
+
+    def start(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
+        sock.bind((self.host, self.port))
+        sock.settimeout(0.1)
+        self._sock = sock
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._rx_loop, name="isaac-sidecar-udp", daemon=True)
+        self._thread.start()
+
+    def _rx_loop(self) -> None:
+        assert self._sock is not None
+        while not self._stop_evt.is_set():
+            try:
+                data, _ = self._sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 4:
+                continue
+            magic = data[:4]
+            if magic == b"DPT1":
+                with self._lock:
+                    self._dpt1_queue.append(data)
+            elif magic == b"TRTH":
+                try:
+                    obj = json.loads(data[4:].decode("utf-8"))
+                    with self._lock:
+                        self._latest_truth = obj
+                except Exception:
+                    pass
+            elif magic == b"XYZI" and len(data) >= _XYZI_CHUNK_HDR.size:
+                _, seq, idx, total = _XYZI_CHUNK_HDR.unpack_from(data, 0)
+                chunk = data[_XYZI_CHUNK_HDR.size :]
+                if total == 0:
+                    continue
+                if seq != self._pending_seq:
+                    self._pending_seq = seq
+                    self._pending_total = total
+                    self._pending_chunks = {idx: chunk}
+                else:
+                    self._pending_chunks[idx] = chunk
+                if len(self._pending_chunks) == self._pending_total:
+                    full = b"".join(self._pending_chunks[i] for i in range(self._pending_total))
+                    with self._lock:
+                        self._latest_cloud_xyzi = full
+                    self._pending_chunks = {}
+
+    def pop_truth(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            val = self._latest_truth
+            self._latest_truth = None
+            return val
+
+    def latest_truth(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._latest_truth
+
+    def pop_cloud_xyzi(self) -> Optional[bytes]:
+        with self._lock:
+            val = self._latest_cloud_xyzi
+            self._latest_cloud_xyzi = None
+            return val
+
+    def pop_dpt1_packets(self) -> List[bytes]:
+        with self._lock:
+            out = list(self._dpt1_queue)
+            self._dpt1_queue.clear()
+            return out
+
+    def close(self) -> None:
+        self._stop_evt.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None

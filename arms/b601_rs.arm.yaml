@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+# reBot Arm B601-RS (RobStride motors), dora-moveit arm description 1.0.
+# Adapted from rebot-b601-rs-dora-node/arms/b601_rs.arm.yaml (Apache-2.0).
+format: arm_description
+version: '1.0'
+name: b601_rs
+collision_margin: 0.02
+chains:
+  main:
+    mount:
+      parent: world
+      xyz:
+      - 0.0
+      - 0.0
+      - 0.0
+      rpy:
+      - 0.0
+      - 0.0
+      - 0.0
+    joints:
+    - name: joint1
+      type: revolute
+      lower: -2.5307
+      upper: 2.5307
+      velocity: 1.0
+      effort: 36.0
+      axis:
+      - 0.0
+      - 0.0
+      - -1.0
+      origin:
+        xyz:
+        - -0.00034283
+        - -0.00098683
+        - 0.075
+        rpy:
+        - 0.0
+        - 0.0
+        - 0.0
+    - name: joint2
+      type: revolute
+      lower: 0.0
+      upper: 2.967
+      velocity: 1.0
+      effort: 36.0
+      axis:
+      - 0.0
+      - 0.0
+      - 1.0
+      origin:
+        xyz:
+        - 0.020343
+        - 0.027237
+        - 0.07
+        rpy:
+        - -1.5708
+        - 0.0
+        - 0.0
+    - name: joint3
+      type: revolute
+      lower: 0.0
+      upper: 3.14
+      velocity: 1.0
+      effort: 36.0
+      axis:
+      - 0.0
+      - 0.0
+      - -1.0
+      origin:
+        xyz:
+        - -0.236
+        - 0.0
+        - 0.0
+        rpy:
+        - 0.0
+        - 0.0
+        - 0.0
+    - name: joint4
+      type: revolute
+      lower: -1.3962
+      upper: 1.57
+      velocity: 1.5
+      effort: 14.0
+      axis:
+      - 0.0
+      - 0.0
+      - -1.0
+      origin:
+        xyz:
+        - 0.228
+        - -0.072746
+        - 0.0045
+        rpy:
+        - 0.0
+        - 0.0
+        - 0.0
+    - name: joint5
+      type: revolute
+      lower: -1.57
+      upper: 1.57
+      velocity: 1.5
+      effort: 14.0
+      axis:
+      - 0.0
+      - 0.0
+      - -1.0
+      origin:
+        xyz:
+        - 0.087
+        - -0.048
+        - -0.03075
+        rpy:
+        - -1.5708
+        - 0.0
+        - 0.0
+    - name: joint6
+      type: revolute
+      lower: -2.2689
+      upper: 2.2689
+      velocity: 1.5
+      effort: 14.0
+      axis:
+      - 0.0
+      - 0.0
+      - -1.0
+      origin:
+        xyz:
+        - 0.0365
+        - 0.0
+        - 0.048
+        rpy:
+        - 0.0
+        - 1.5708
+        - 0.0
+    collision:
+    - link: base
+      shape: sphere
+      size:
+      - 0.06
+    - link: link1
+      shape: sphere
+      size:
+      - 0.05
+    - link: link2
+      shape: sphere
+      size:
+      - 0.05
+    - link: link3
+      shape: sphere
+      size:
+      - 0.045
+    - link: link4
+      shape: sphere
+      size:
+      - 0.04
+    - link: link5
+      shape: sphere
+      size:
+      - 0.035
+    - link: link6
+      shape: sphere
+      size:
+      - 0.035
+    tool:
+      xyz:
+      - 0.0
+      - 0.0
+      - 0.16621
+    named_poses:
+      home:
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      ready:
+      - 0.0
+      - 0.52
+      - 0.36
+      - 0.16
+      - 0.0
+      - 0.0

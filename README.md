@@ -9,6 +9,8 @@ Apache-2.0 Dora simulator bridge for **NVIDIA Isaac Sim 6.2+** over **UCX** (+ l
 
 ## Architecture
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for a deep dive into the 5-node Tracer Mini + ReBot B601-RS pick-and-place demo, Dora components, inference & AI/VLA plug points, advantages of Dora-rs + Isaac Sim 6.2 UCX, and when NVIDIA Isaac OS is (and isn't) needed.
+
 ### Phase 1: SO-101 Arm + Gripper (`dora_isaac_sim_ucx.node`)
 
 ```text
@@ -132,14 +134,14 @@ Runs `isaac_mobile_manip`, `dora-moveit` `arm_gate`, `pose_tree_node` (live `DPT
 
 | Suite | Target / Adapter | Result | Highlights |
 | --- | --- | --- | --- |
-| Unit & Golden Fixtures (`pytest`) | Codecs + Mock + Chassis + Packs | **24/24 PASS** | Golden Isaac Sim 6.2.0.1 fixtures (`JointState 376 B`, `Time 32 B`, `Image meta 152 B`, `JointCommand 328 B "IJCM"`, `Odometry 456 B`, `Imu 120 B`) + `DPT1` + `dora-nav` + `chassis_contract` 1.3 + both `arp-sdk` capability pins |
+| Unit & Golden Fixtures (`pytest`) | Codecs + Mock + Chassis + Packs | **25/25 PASS** | Golden Isaac Sim 6.2.0.1 fixtures (`JointState 376 B`, `Time 32 B`, `Image meta 152 B`, `JointCommand 328 B "IJCM"`, `Odometry 456 B`, `Imu 120 B`) + `DPT1` + `dora-nav` + `chassis_contract` 1.3 + sustained `blocked` grip preload + both `arp-sdk` capability pins |
 | Phase 1 SO-101 L0 / L1 / Live L2 | `so101_isaac_fake`, `so101_isaac_sim` | **9/9, 21/21, 6/6 PASS (`level: L2`)** | `boot_still: 0.0000 rad`, `reach: 0.0088 rad`, `stop: 0.54 s / 0.0026 rad`, `estop: 0.0000 rad`, `static.core_untouched` PASS |
 | Phase 1 SO-101 `arm-api` & `arm-exec/2` | `so101_isaac_fake` + live `so101_isaac_sim` | **13/13, 15/15 PASS** | `move_measured: 0.0029 rad`, `gripper: 0.000`, 0 tracebacks |
-| Phase 2 B601-RS L0 / L1 / Live L2 | `b601_isaac_fake`, `b601_isaac_sim` | **9/9, 21/21, 6/6 PASS (`level: L2`)** | `boot_still: 0.0008 rad`, `reach: 0.0048 rad < 0.02`, `stop: 0.78 s / 0.0012 rad`, `estop: 0.0001 rad`, `static.core_untouched` PASS |
+| Phase 2 B601-RS L0 / L1 / Live L2 | `b601_isaac_fake`, `b601_isaac_sim` | **9/9, 21/21, 6/6 PASS (`level: L2`)** | `boot_still: 0.0001 rad`, `reach: 0.0019 rad < 0.02`, `stop: 0.0000 rad`, `estop: 0.0000 rad`, `static.core_untouched` PASS |
 | Phase 2 B601-RS `arm-exec/2` | `b601_isaac_fake` + live `b601_isaac_sim` | **15/15 PASS** (both) | Live Isaac Sim: `move_measured: 0.0042 rad`, dual-finger `gripper: 0.001`, `revoke_evidence <= 0.0003 rad`, 0 tracebacks |
 | Phase 2 Live Mobile-Manipulator E2E | `mobile_manip_node` (Tracer Mini + B601-RS) | **PASS** | ~34 Hz live control, chassis drove `0.296 m` (`DPT1` & `UCX Odometry` exact match), arm tracked `[0.35, 0.45, 0.25]` (`<= 0.019 rad` while driving), dual gripper symmetric (`0.0453 / 0.0449 m`), malformed `chassis_estop` stopped wheels to `0.0000 rad/s`, live `20,000`-pt RTX LiDAR, live IMU (`1g` + yaw rate), lit 640×480 D415 & D405 RGB |
 | `dora-pose-tree` Rust `DPT1` Interop | `dora-pose-tree-wire` (`apply_wire_bytes`) | **PASS** | Byte-for-byte decode of `FrameManifest` + `StaticBatch` + `DynamicBatch` and multi-hop `map -> laser_frame` / `map -> wrist_d405_link` lookups in Rust `PoseTree` |
-| 5-Node Mobile-Manip Demo (`examples/tracer_b601_pick_demo/`) | Mock & Live Isaac Sim `6.2.0.1` (`dora run`) | **PASS** | All 5 Dora nodes exit 0 (`arm_gate`, `pose_tree_node`, `perception_monitor`, `mission_coordinator`, `isaac_mobile_manip`): drove `0.506 m` to `WorkTable` (`0.583 m` RTX LiDAR clearance), D415 detected `TargetGreen` (`4,126 px`), `590` live `DPT1` packets, full pre-grasp/grasp/lift/stow in `28.5 s` |
+| 5-Node Mobile-Manip Pick-and-Place Demo (`examples/tracer_b601_pick_demo/`) | Mock & Live Isaac Sim `6.2.0.1` (`dora run`) | **PASS** | All 5 Dora nodes exit 0: zero-bounce approach (`base_z = 0.0650 m`), 6-DOF IK (`0.03–0.10 mm`), real PhysX friction pickup of `TargetGreen` from `(1.260, 0.000, 0.474)` → `+14.1 cm` lift → placed onto drop-zone pad at `(1.241, +0.215, 0.474)`, 3-view composite MP4 |
 
 ## `arp-sdk` Integration (`packs/`)
 

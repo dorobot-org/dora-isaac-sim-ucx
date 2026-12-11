@@ -96,6 +96,7 @@ class DoraIsaacMobileManipNode:
         sidecar: Optional[SidecarUdpReceiver] = None,
         publish_cameras: bool = True,
         publish_clock: bool = True,
+        publish_eval: bool = False,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
     ) -> None:
@@ -106,6 +107,7 @@ class DoraIsaacMobileManipNode:
         self.truth = truth
         self.publish_cameras = bool(publish_cameras)
         self.publish_clock = bool(publish_clock)
+        self.publish_eval = bool(publish_eval)
         self.clock = clock
         self.wall = wall
         self.stamper = SourceStamper(mono_ns=bridge.mono_ns)
@@ -240,11 +242,15 @@ class DoraIsaacMobileManipNode:
             )
             self.node.send_output("imu", _encode_json_bytes(imu_payload))
 
-        # 6. Publish UDP sidecar streams (RTX LiDAR cloud.XYZI/v1, sim.truth, DPT1 TF)
+        # 6. Publish UDP sidecar streams (RTX LiDAR cloud.XYZI/v1, sim.truth, DPT1 TF, optional eval_metrics)
         if self.sidecar is not None:
             tr = self.sidecar.pop_truth()
             if tr is not None:
                 self.node.send_output("sim_truth", _encode_json_bytes(tr))
+            if self.publish_eval:
+                ev = self.sidecar.pop_eval()
+                if ev is not None:
+                    self.node.send_output("eval_metrics", _encode_json_bytes(ev))
             cloud = self.sidecar.pop_cloud_xyzi()
             if cloud is not None:
                 self.node.send_output(
@@ -451,6 +457,7 @@ def build_mobile_manip_node_from_env(
         f"arm={desc.name}, wheels=4, cameras={'on' if publish_cameras else 'off'}",
         flush=True,
     )
+    publish_eval = (env.get("ISAAC_PUBLISH_EVAL") or "0").strip() == "1"
     return DoraIsaacMobileManipNode(
         bridge,
         chassis,
@@ -459,6 +466,7 @@ def build_mobile_manip_node_from_env(
         sidecar=sidecar,
         publish_cameras=publish_cameras,
         publish_clock=publish_clock,
+        publish_eval=publish_eval,
         clock=clock,
         wall=wall,
     )

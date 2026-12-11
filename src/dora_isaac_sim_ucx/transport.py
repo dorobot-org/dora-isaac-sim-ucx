@@ -771,6 +771,7 @@ class SidecarUdpReceiver:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._latest_truth: Optional[Dict[str, Any]] = None
+        self._latest_eval: Optional[Dict[str, Any]] = None
         self._latest_cloud_xyzi: Optional[bytes] = None
         self._dpt1_queue: collections.deque[bytes] = collections.deque(maxlen=64)
         self._pending_seq: int = -1
@@ -813,6 +814,13 @@ class SidecarUdpReceiver:
                         self._latest_truth = obj
                 except Exception:
                     pass
+            elif magic == b"EVAL":
+                try:
+                    obj = json.loads(data[4:].decode("utf-8"))
+                    with self._lock:
+                        self._latest_eval = obj
+                except Exception:
+                    pass
             elif magic == b"XYZI" and len(data) >= _XYZI_CHUNK_HDR.size:
                 _, seq, idx, total = _XYZI_CHUNK_HDR.unpack_from(data, 0)
                 chunk = data[_XYZI_CHUNK_HDR.size :]
@@ -834,6 +842,12 @@ class SidecarUdpReceiver:
         with self._lock:
             val = self._latest_truth
             self._latest_truth = None
+            return val
+
+    def pop_eval(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            val = self._latest_eval
+            self._latest_eval = None
             return val
 
     def latest_truth(self) -> Optional[Dict[str, Any]]:

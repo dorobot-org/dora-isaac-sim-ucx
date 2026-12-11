@@ -114,6 +114,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--disable-lidar", action="store_true", help="Disable RTX LiDAR sidecar streaming")
     p.add_argument("--disable-cameras", action="store_true", help="Disable UCX camera render products")
     p.add_argument("--record-dir", default=None, help="Optional directory to record 3rd-person overview camera PNG frames")
+    p.add_argument("--randomize-cubes", action="store_true", help="Randomize tabletop cube XY positions on episode reset for VLA eval")
+    p.add_argument("--seed", type=int, default=42, help="RNG seed for --randomize-cubes (default 42)")
     p.add_argument("--headless", action="store_true", help="Run headless")
     args, _ = p.parse_known_args(argv)
     return args
@@ -274,6 +276,8 @@ class SidecarPublisher:
         if cube_prim is not None and cube_prim.IsValid():
             self._prims["TargetGreen"] = cube_prim
             self._prim_paths["TargetGreen"] = "/World/Environment/TargetGreen"
+        self._max_lift_z_m: float = 0.0
+        self._place_target_xy: Tuple[float, float] = (1.24, 0.22)
         self._step_count = 0
         self._static_bytes = None
         self._lidar_sensor = None
@@ -409,21 +413,37 @@ class SidecarPublisher:
         else:
             ee_pose = self._live_world_pose("gripper_end")
 
-        if "TargetGreen" in self._prims and (self._step_count == 1 or self._step_count % 50 == 0):
+        if "TargetGreen" in self._prims:
             cube_pose = self._live_world_pose("TargetGreen")
             if cube_pose is not None:
                 cpos = cube_pose[0]
-                logger.info(
-                    "step=%d TargetGreen=(%.3f, %.3f, %.3f) base_z=%.4f ee=(%.3f, %.3f, %.3f)",
-                    self._step_count,
-                    cpos[0],
-                    cpos[1],
-                    cpos[2],
-                    float(bl_pose[0][2]) if bl_pose is not None else -1.0,
-                    ee_pose[0][0] if ee_pose is not None else -1.0,
-                    ee_pose[0][1] if ee_pose is not None else -1.0,
-                    ee_pose[0][2] if ee_pose is not None else -1.0,
-                )
+                if cpos[2] > self._max_lift_z_m:
+                    self._max_lift_z_m = float(cpos[2])
+                if self._step_count == 1 or self._step_count % 5 == 0:
+                    place_err = math.hypot(cpos[0] - self._place_target_xy[0], cpos[1] - self._place_target_xy[1])
+                    eval_obj = {
+                        "step": self._step_count,
+                        "target_green_xyz": [round(cpos[0], 4), round(cpos[1], 4), round(cpos[2], 4)],
+                        "max_lift_z_m": round(self._max_lift_z_m, 4),
+                        "place_target_xy": list(self._place_target_xy),
+                        "place_error_m": round(place_err, 4),
+                        "picked_up": bool(self._max_lift_z_m >= 0.56),
+                        "placed": bool(self._max_lift_z_m >= 0.56 and place_err <= 0.04 and cpos[2] <= 0.485),
+                    }
+                    self._send_udp(b"EVAL" + json.dumps(eval_obj, separators=(",", ":")).encode("utf-8"))
+                if self._step_count == 1 or self._step_count % 50 == 0:
+                    logger.info(
+                        "step=%d TargetGreen=(%.3f, %.3f, %.3f) max_z=%.3f base_z=%.4f ee=(%.3f, %.3f, %.3f)",
+                        self._step_count,
+                        cpos[0],
+                        cpos[1],
+                        cpos[2],
+                        self._max_lift_z_m,
+                        float(bl_pose[0][2]) if bl_pose is not None else -1.0,
+                        ee_pose[0][0] if ee_pose is not None else -1.0,
+                        ee_pose[0][1] if ee_pose is not None else -1.0,
+                        ee_pose[0][2] if ee_pose is not None else -1.0,
+                    )
         if arm_pose is not None and ee_pose is not None:
             t_a, q_a = arm_pose
             t_e, q_e = ee_pose
@@ -603,12 +623,30 @@ def main(argv: Optional[List[str]] = None) -> None:
     from isaacsim.ucx.core import add_listener, remove_listener
     import omni.usd
 
+    rng = np.random.default_rng(int(args.seed))
+
+    def _maybe_randomize_cubes() -> None:
+        if not args.randomize_cubes:
+            return
+        from pxr import Gf, UsdGeom
+
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        prim = stage.GetPrimAtPath("/World/Environment/TargetGreen")
+        if prim and prim.IsValid():
+            dx = float(rng.uniform(-0.02, 0.02))
+            dy = float(rng.uniform(-0.025, 0.025))
+            UsdGeom.XformCommonAPI(prim).SetTranslate(Gf.Vec3d(1.26 + dx, 0.0 + dy, 0.474))
+            logger.info("Randomized TargetGreen -> (%.3f, %.3f, 0.474)", 1.26 + dx, dy)
+
     def load_and_init() -> float:
         logger.info("Opening scene: %s", scene_path)
         if not open_stage(scene_path):
             raise RuntimeError(f"Failed to open stage: {scene_path}")
         while is_stage_loading():
             sim_app.update()
+        _maybe_randomize_cubes()
         _configure_stage(args.port, disable_cameras=args.disable_cameras)
         dt = _resolve_physics_dt(args.sim_dt)
         SimulationManager.set_physics_dt(dt)

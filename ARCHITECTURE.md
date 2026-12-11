@@ -156,3 +156,19 @@ NVIDIA **Isaac OS** is NVIDIA's deterministic real-time robotics runtime built o
 
 ### Bottom Line for Tracer Mini + ReBot B601-RS
 For a wheeled mobile manipulator with a 6-DOF arm running 50 Hz control loops, 2 RealSense cameras, and a Livox Mid-360 LiDAR, **Isaac OS is unnecessary overhead**: Dora-rs + `dora-isaac-sim-ucx` delivers full Isaac Sim 6.2 RTX fidelity, deterministic fail-closed safety, and sim-to-real parity on standard Linux hardware while keeping the door open to interoperate with Isaac OS over UCX whenever future humanoid or Jetson Thor hard-RT workloads require it.
+
+---
+
+## 7. Tier A/B Edge & Cloud Async VLA Testbed (`examples/tracer_b601_vla_demo/`)
+
+To directly validate [`dorobot-org/arp-sdk#8`](https://github.com/dorobot-org/arp-sdk/issues/8) (*Support edge/cloud VLA high-efficiency inference — Tier A/B*), `dora-isaac-sim-ucx` includes a pure-CPU dual-rate chunk execution library (`src/dora_isaac_sim_ucx/vla_chunk.py`) and an end-to-end 4-node Dora testbed (`examples/tracer_b601_vla_demo/`):
+
+- **Step 1A (`ActionChunkHandler` + `action_chunk_executor.py`, 50 Hz on robot edge):** Enforces `control_epoch` & monotonic `frame_seq` fencing, **Echo Monotonic Timestamp** delay compensation (`skip_steps = (now_mono_ns - edge_capture_monotonic_ns) / dt_s`, zero wall-clock sync required), cosine chunk-boundary blending (`handover_blend_steps`), `StartUpOp` smoothstep takeover, and rate/accel-limited fail-closed `CLOUD_CHUNK_TIMEOUT` Safe-Hold—all feeding strictly through `dora-moveit` `arm_gate`.
+- **Step 1B (`vla_client_node.py` + `vla_chunk_server.py`, ~6 Hz pipelined async HTTP):** Compresses Mast D415 + Wrist D405 frames to 160×120 PNG thumbnails, pipelines up to 3 in-flight `/predict_chunk` requests so 200+ ms cloud RTT never starves the 50 Hz edge buffer, and supports latency/jitter, stale-epoch, and mid-lift cloud outage fault injection—swappable 1:1 with GR00T / Pi0 / OpenVLA / Ascend 910B endpoints.
+- **Closed-Loop Eval Scoring (`EVAL` UDP sidecar + `--randomize-cubes`):** Streams ground-truth `TargetGreen` lift height and drop-zone placement error on optional `eval_metrics` (`ISAAC_PUBLISH_EVAL=1`).
+
+| Scenario (Isaac Sim 6.2.0.1 RTX) | Avg / p95 E2E Latency | Skip Steps | Stale Epochs Fenced | Max Joint Step | Physical Outcome |
+| --- | --- | --- | --- | --- | --- |
+| **Tier A (Edge ~20 ms)** | 218.2 / 365.4 ms | 10.9 | 0 | 0.0256 rad | Picked (`max_z = 0.6151 m`) & placed (**3.5 mm** error) |
+| **Tier B (Cloud 200 ± 30 ms + stale)** | 400.6 / 527.5 ms | 20.0 | **16** | 0.0250 rad | Picked (`max_z = 0.6205 m`) & placed (**5.5 mm** error) |
+| **Mid-Lift Outage (`--fault timeout`)** | 377.7 / 538.7 ms | 18.9 | 0 | 0.0250 rad | `CLOUD_CHUNK_TIMEOUT` Safe-Hold: cube held mid-air at `z = 0.6095 m`, **`0.00004 rad`** drift |

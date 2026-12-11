@@ -152,19 +152,36 @@ PYTHONPATH="" .venv/bin/dora-moveit-check arm-exec --package . --arm b601_rs --w
 ./examples/tracer_b601_pick_demo/encode_video.sh work_demo/tracer_b601_demo.mp4
 ```
 
+### 6. Run the Tier A/B Edge & Cloud VLA Testbed (`examples/tracer_b601_vla_demo/`)
+
+Validates dual-rate async VLA inference (`dora_isaac_sim_ucx.vla_chunk.ActionChunkHandler` + `vla_client_node` + `action_chunk_executor`) for [`dorobot-org/arp-sdk#8`](https://github.com/dorobot-org/arp-sdk/issues/8) with Echo Monotonic Timestamp latency compensation, `control_epoch` fencing, cosine chunk-boundary blending, and rate-limited `CLOUD_CHUNK_TIMEOUT` Safe-Hold:
+
+```bash
+# CPU-only CI mocks (Tier A edge, Tier B 200 ms +/- 30 ms cloud + stale epoch, mid-lift outage)
+./examples/tracer_b601_vla_demo/run_vla_demo.sh --mock --tier a
+./examples/tracer_b601_vla_demo/run_vla_demo.sh --mock --tier b
+./examples/tracer_b601_vla_demo/run_vla_demo.sh --mock --fault timeout
+
+# Live Isaac Sim 6.2+ on RTX GPU (start ./tools/run_mobile_manip_sim.sh first; add --randomize-cubes for multi-trial eval)
+./examples/tracer_b601_vla_demo/run_vla_demo.sh --tier a
+./examples/tracer_b601_vla_demo/run_vla_demo.sh --tier b
+./examples/tracer_b601_vla_demo/run_vla_demo.sh --fault timeout
+```
+
 ---
 
 ## Verified Results (Isaac Sim 6.2.0.1, RTX 5090)
 
 | Suite | Target / Adapter | Result | Highlights |
 | --- | --- | --- | --- |
-| Unit & Golden Fixtures (`pytest`) | Codecs + Mock + Chassis + Packs | **25/25 PASS** | Golden Isaac Sim 6.2.0.1 fixtures (`JointState 376 B`, `Time 32 B`, `Image meta 152 B`, `JointCommand 328 B "IJCM"`, `Odometry 456 B`, `Imu 120 B`) + `DPT1` + `dora-nav` + `chassis_contract` 1.3 + sustained `blocked` grip preload + both `arp-sdk` capability pins |
+| Unit & Golden Fixtures (`pytest`) | Codecs + Mock + Chassis + VLA Chunk + Packs | **30/30 PASS** | Golden Isaac Sim 6.2.0.1 fixtures (`JointState 376 B`, `Time 32 B`, `Image meta 152 B`, `JointCommand 328 B "IJCM"`, `Odometry 456 B`, `Imu 120 B`) + `DPT1` + `dora-nav` + `chassis_contract` 1.3 + sustained `blocked` grip preload + `ActionChunkHandler` (Echo Monotonic Timestamp, fencing, blending, Safe-Hold) + both `arp-sdk` capability pins |
 | Phase 1 SO-101 L0 / L1 / Live L2 | `so101_isaac_fake`, `so101_isaac_sim` | **9/9, 21/21, 6/6 PASS (`level: L2`)** | `boot_still: 0.0000 rad`, `reach: 0.0088 rad`, `stop: 0.54 s / 0.0026 rad`, `estop: 0.0000 rad`, `static.core_untouched` PASS |
 | Phase 1 SO-101 `arm-api` & `arm-exec/2` | `so101_isaac_fake` + live `so101_isaac_sim` | **13/13, 15/15 PASS** | `move_measured: 0.0029 rad`, `gripper: 0.000`, 0 tracebacks |
 | Phase 2 B601-RS L0 / L1 / Live L2 | `b601_isaac_fake`, `b601_isaac_sim` | **9/9, 21/21, 6/6 PASS (`level: L2`)** | `boot_still: 0.0001 rad`, `reach: 0.0019 rad < 0.02`, `stop: 0.0000 rad`, `estop: 0.0000 rad`, `static.core_untouched` PASS |
 | Phase 2 B601-RS `arm-exec/2` | `b601_isaac_fake` + live `b601_isaac_sim` | **15/15 PASS** (both) | Live Isaac Sim: `move_measured: 0.0042 rad`, dual-finger `gripper: 0.001`, `revoke_evidence <= 0.0003 rad`, 0 tracebacks |
 | `dora-pose-tree` Rust `DPT1` Interop | `dora-pose-tree-wire` (`apply_wire_bytes`) | **PASS** | Byte-for-byte decode of `FrameManifest` + `StaticBatch` + `DynamicBatch` and multi-hop `map -> laser_frame` / `map -> wrist_d405_link` lookups in Rust `PoseTree` |
 | 5-Node Mobile-Manip Pick-and-Place Demo (`examples/tracer_b601_pick_demo/`) | Mock & Live Isaac Sim `6.2.0.1` (`dora run`) | **PASS** | All 5 Dora nodes exit 0: zero-bounce approach (`base_z = 0.0650 m`), 6-DOF IK (`0.03–0.10 mm`), real PhysX friction pickup of `TargetGreen` from `(1.260, 0.000, 0.474)` → `+14.1 cm` lift → placed onto drop-zone pad at `(1.241, +0.215, 0.474)`, 3-view composite MP4 & GIF |
+| Tier A/B Edge & Cloud VLA Testbed (`examples/tracer_b601_vla_demo/`) | Mock & Live Isaac Sim `6.2.0.1` (`dora run`) | **6/6 PASS** (3 mock + 3 live RTX) | Live RTX Tier A: `max_lift_z = 0.6151 m`, `place_error = 3.5 mm`, `max_step = 0.0256 rad`; Live RTX Tier B (`400.6 ms` avg / `527.5 ms` p95 end-to-end latency, 16 stale-epoch chunks fenced): `max_lift_z = 0.6205 m`, `place_error = 5.5 mm`, `max_step = 0.0250 rad`; Live RTX mid-lift outage: `CLOUD_CHUNK_TIMEOUT` Safe-Hold holds cube mid-air at `z = 0.6095 m` with `0.00004 rad` post-settle drift |
 
 ## `arp-sdk` Integration (`packs/`)
 

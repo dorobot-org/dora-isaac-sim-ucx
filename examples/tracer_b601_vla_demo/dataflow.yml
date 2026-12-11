@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tier A/B Edge & Cloud VLA Mobile-Manipulator Demo against live NVIDIA Isaac Sim 6.2+ (RTX GPU).
+# Wires: isaac_mobile_manip <-> arm_gate <-> action_chunk_executor (Step 1A) <-> vla_client_node (Step 1B)
+
+nodes:
+  - id: isaac_mobile_manip
+    path: python
+    args: -m dora_isaac_sim_ucx.mobile_manip_node
+    env:
+      ROBOT_DESCRIPTION: ../../arms/b601_rs.arm.yaml
+      ISAAC_JOINT_MAP: ../../scenes/tracer_b601_joint_map.yaml
+      ISAAC_UCX_TRANSPORT: "ucx"
+      ISAAC_UCX_HOST: "127.0.0.1"
+      ISAAC_UCX_PORT: "50008"
+      ISAAC_SIDECAR_PORT: "50009"
+      ISAAC_CONNECT_TIMEOUT_S: "30.0"
+      ISAAC_CONNECT_SETTLE_S: "1.5"
+      ISAAC_GRAVITY_TRIM_KI: "0.0"
+      ISAAC_PUBLISH_CAMERA: "1"
+      ISAAC_PUBLISH_CLOCK: "1"
+      ISAAC_PUBLISH_EVAL: "1"
+    inputs:
+      tick: dora/timer/millis/20
+      joint_setpoint: arm_gate/joint_setpoint
+      stop: arm_gate/stop
+      estop: arm_gate/estop
+      release: arm_gate/release
+      end_effector: arm_gate/end_effector
+      cmd_vel: action_chunk_executor/cmd_vel
+      arm: action_chunk_executor/arm
+      chassis_estop: action_chunk_executor/chassis_estop
+    outputs:
+      - arm_joint_state
+      - arm_status
+      - chassis_state
+      - odom
+      - imu
+      - lidar_cloud
+      - sim_truth
+      - eval_metrics
+      - dpt1_tf
+      - camera_front_rgb
+      - camera_wrist_rgb
+      - sim_clock
+
+  - id: arm_gate
+    path: python
+    args: -m dora_moveit.nodes.arm_gate
+    env:
+      ROBOT_DESCRIPTION: ../../arms/b601_rs.arm.yaml
+    inputs:
+      tick: dora/timer/millis/50
+      arm_status: isaac_mobile_manip/arm_status
+      setpoint_in: action_chunk_executor/setpoint_in
+      end_effector_in: action_chunk_executor/end_effector_in
+      stop_request: action_chunk_executor/stop_request
+      estop_request: action_chunk_executor/estop_request
+      release_request: action_chunk_executor/release_request
+    outputs:
+      - joint_setpoint
+      - stop
+      - estop
+      - release
+      - end_effector
+      - halt
+      - gate_status
+
+  - id: vla_client_node
+    path: python
+    args: vla_client_node.py
+    inputs:
+      tick: dora/timer/millis/20
+      arm_joint_state: isaac_mobile_manip/arm_joint_state
+      camera_front_rgb: isaac_mobile_manip/camera_front_rgb
+      camera_wrist_rgb: isaac_mobile_manip/camera_wrist_rgb
+      policy_context: action_chunk_executor/policy_context
+    outputs:
+      - action_chunk
+
+  - id: action_chunk_executor
+    path: python
+    args: action_chunk_executor.py
+    inputs:
+      tick: dora/timer/millis/20
+      arm_joint_state: isaac_mobile_manip/arm_joint_state
+      chassis_state: isaac_mobile_manip/chassis_state
+      sim_truth: isaac_mobile_manip/sim_truth
+      odom: isaac_mobile_manip/odom
+      eval_metrics: isaac_mobile_manip/eval_metrics
+      action_chunk: vla_client_node/action_chunk
+    outputs:
+      - cmd_vel
+      - arm
+      - chassis_estop
+      - setpoint_in
+      - end_effector_in
+      - stop_request
+      - estop_request
+      - release_request
+      - policy_context

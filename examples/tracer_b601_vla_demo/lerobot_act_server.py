@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import math
+from pathlib import Path
 import threading
 import time
 from typing import Any, Optional
@@ -60,12 +61,26 @@ def _select_device(requested: str) -> str:
 
 
 def run_server(args: argparse.Namespace) -> None:
-    from lerobot.policies.act.modeling_act import ACTPolicy  # noqa: PLC0415
     from lerobot.policies.factory import make_pre_post_processors  # noqa: PLC0415
 
     device = _select_device(args.device)
-    print(f"[lerobot_act_server] Loading ACT checkpoint from {args.checkpoint} on device={device} ...", flush=True)
-    policy = ACTPolicy.from_pretrained(args.checkpoint).to(device).eval()
+    cfg_json = json.loads((Path(args.checkpoint) / "config.json").read_text(encoding="utf-8"))
+    pol_type = cfg_json.get("type", "act") if args.policy_type == "auto" else args.policy_type
+    print(
+        f"[lerobot_vla_server] Loading {pol_type} checkpoint from {args.checkpoint} on device={device} ...",
+        flush=True,
+    )
+    if pol_type == "smolvla":
+        from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy  # noqa: PLC0415
+
+        policy = SmolVLAPolicy.from_pretrained(args.checkpoint).to(device).eval()
+    elif pol_type == "act":
+        from lerobot.policies.act.modeling_act import ACTPolicy  # noqa: PLC0415
+
+        policy = ACTPolicy.from_pretrained(args.checkpoint).to(device).eval()
+    else:
+        raise ValueError(f"Unsupported policy_type={pol_type!r}; use 'act' or 'smolvla'")
+
     pre, post = make_pre_post_processors(
         policy.config,
         pretrained_path=args.checkpoint,
@@ -73,23 +88,37 @@ def run_server(args: argparse.Namespace) -> None:
         postprocessor_overrides={"device_processor": {"device": device}},
     )
 
+    # Detect exact image feature keys expected by the checkpoint (e.g. agentview/eye_in_hand vs camera1/camera2)
+    in_feats = list(cfg_json.get("input_features", {}).keys())
+    front_key = "observation.images.camera1" if "observation.images.camera1" in in_feats else "observation.images.agentview"
+    wrist_key = "observation.images.camera2" if "observation.images.camera2" in in_feats else "observation.images.eye_in_hand"
+    task_prompt = args.task
+
+    def _build_obs(state_t: torch.Tensor, front_t: torch.Tensor, wrist_t: torch.Tensor) -> dict[str, Any]:
+        obs: dict[str, Any] = {
+            "observation.state": state_t,
+            front_key: front_t,
+            wrist_key: wrist_t,
+        }
+        if pol_type == "smolvla":
+            obs["task"] = [task_prompt]
+        return obs
+
     # Warm up one forward pass so first live request has no JIT/cuDNN spike
     zeros_img = torch.zeros((1, 3, 480, 640), dtype=torch.float32)
     zeros_state = torch.zeros((1, 7), dtype=torch.float32)
     with torch.inference_mode():
-        wb = pre(
-            {
-                "observation.state": zeros_state,
-                "observation.images.agentview": zeros_img,
-                "observation.images.eye_in_hand": zeros_img,
-            }
-        )
+        wb = pre(_build_obs(zeros_state, zeros_img, zeros_img))
         t_w0 = time.monotonic()
         _ = post(policy.predict_action_chunk(wb))
         if device == "cuda":
             torch.cuda.synchronize()
         warmup_ms = (time.monotonic() - t_w0) * 1000.0
-    print(f"[lerobot_act_server] Model ready on {device} (warmup={warmup_ms:.1f} ms)", flush=True)
+    print(
+        f"[lerobot_vla_server] Model ready (type={pol_type}, device={device}, "
+        f"front_key={front_key}, wrist_key={wrist_key}, warmup={warmup_ms:.1f} ms)",
+        flush=True,
+    )
 
     infer_lock = threading.Lock()
     ret_anchor: dict[str, Any] = {"q0": None}
@@ -197,13 +226,7 @@ def run_server(args: argparse.Namespace) -> None:
 
             t0 = time.monotonic()
             with infer_lock, torch.inference_mode():
-                batch = pre(
-                    {
-                        "observation.state": state_t,
-                        "observation.images.agentview": front_t,
-                        "observation.images.eye_in_hand": wrist_t,
-                    }
-                )
+                batch = pre(_build_obs(state_t, front_t, wrist_t))
                 act_norm = policy.predict_action_chunk(batch)
                 act = post(act_norm)
                 if device == "cuda":
@@ -234,7 +257,7 @@ def run_server(args: argparse.Namespace) -> None:
                 "edge_capture_monotonic_ns": str(int(req["edge_capture_monotonic_ns"])),
                 "frame_seq": int(req["frame_seq"]),
                 "control_epoch": int(req["control_epoch"]),
-                "policy_id": f"lerobot_act_{device}",
+                "policy_id": f"lerobot_{pol_type}_{device}",
                 "done": bool(done),
                 "infer_ms": round(infer_ms, 2),
                 "rx_wrist_bytes": len(req.get("wrist_rgb_b64", "")),
@@ -267,6 +290,8 @@ def run_server(args: argparse.Namespace) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description="Real GPU/CPU LeRobot ACT Action-Chunk HTTP Server.")
     p.add_argument("--checkpoint", required=True, help="Path to LeRobot pretrained_model directory.")
+    p.add_argument("--policy-type", choices=("auto", "act", "smolvla"), default="auto")
+    p.add_argument("--task", default="pick up the red block and place it in the bowl")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=18765)
     p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")

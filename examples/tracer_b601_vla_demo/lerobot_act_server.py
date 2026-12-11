@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Stage 3 Real GPU/CPU LeRobot ACT Action-Chunk HTTP Server for ReBot B601-RS.
+
+Drop-in replacement for ``vla_chunk_server.py`` speaking the exact same ``POST /predict_chunk``
+and ``GET /health`` contract. Loads a trained LeRobot ``ACTPolicy`` checkpoint (e.g. trained on
+ReBot B601-RS), decodes live compressed dual/wrist camera observations (JPEG/PNG), runs
+``predict_action_chunk()`` on GPU (CUDA) or CPU, converts between URDF radians and Seeed
+LeRobot degree/sign conventions, and echoes ``(edge_capture_monotonic_ns, frame_seq,
+control_epoch)`` verbatim for local ``CLOCK_MONOTONIC`` delay compensation on the robot edge.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import math
+import threading
+import time
+from typing import Any, Optional
+
+import numpy as np
+from PIL import Image
+import torch
+
+JOINT_NAMES = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
+# Seeed LeRobot B601-RS sign convention vs URDF (see rebot-b601-rs-dora-node config/b601_rs.hw.yaml)
+SEEED_DIRS = np.array([1.0, 1.0, -1.0, -1.0, -1.0, 1.0], dtype=np.float32)
+URDF_LOWER = np.array([-2.5307, 0.0, 0.0, -1.3962, -1.57, -2.2689], dtype=np.float32)
+URDF_UPPER = np.array([2.5307, 2.967, 3.14, 1.57, 1.57, 2.2689], dtype=np.float32)
+
+
+def _decode_rgb_tensor(b64: str, target_hw: tuple[int, int] = (480, 640)) -> Optional[torch.Tensor]:
+    if not b64:
+        return None
+    raw = base64.b64decode(b64)
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    h, w = target_hw
+    if img.size != (w, h):
+        img = img.resize((w, h), Image.BILINEAR)
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    # CHW with batch dim -> (1, 3, H, W)
+    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).contiguous()
+
+
+def _select_device(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if torch.cuda.is_available():
+        try:
+            x = torch.zeros(2, device="cuda")
+            _ = (x + 1.0).item() if x.numel() == 1 else float((x + 1.0).sum().item())
+            return "cuda"
+        except Exception as exc:
+            print(f"[lerobot_act_server] CUDA probe failed ({exc}); falling back to cpu", flush=True)
+    return "cpu"
+
+
+def run_server(args: argparse.Namespace) -> None:
+    from lerobot.policies.act.modeling_act import ACTPolicy  # noqa: PLC0415
+    from lerobot.policies.factory import make_pre_post_processors  # noqa: PLC0415
+
+    device = _select_device(args.device)
+    print(f"[lerobot_act_server] Loading ACT checkpoint from {args.checkpoint} on device={device} ...", flush=True)
+    policy = ACTPolicy.from_pretrained(args.checkpoint).to(device).eval()
+    pre, post = make_pre_post_processors(
+        policy.config,
+        pretrained_path=args.checkpoint,
+        preprocessor_overrides={"device_processor": {"device": device}},
+        postprocessor_overrides={"device_processor": {"device": device}},
+    )
+
+    # Warm up one forward pass so first live request has no JIT/cuDNN spike
+    zeros_img = torch.zeros((1, 3, 480, 640), dtype=torch.float32)
+    zeros_state = torch.zeros((1, 7), dtype=torch.float32)
+    with torch.inference_mode():
+        wb = pre(
+            {
+                "observation.state": zeros_state,
+                "observation.images.agentview": zeros_img,
+                "observation.images.eye_in_hand": zeros_img,
+            }
+        )
+        t_w0 = time.monotonic()
+        _ = post(policy.predict_action_chunk(wb))
+        if device == "cuda":
+            torch.cuda.synchronize()
+        warmup_ms = (time.monotonic() - t_w0) * 1000.0
+    print(f"[lerobot_act_server] Model ready on {device} (warmup={warmup_ms:.1f} ms)", flush=True)
+
+    infer_lock = threading.Lock()
+    dt_s = 1.0 / float(args.fps)
+    gripper_scale = float(args.gripper_scale)
+    seeed_mode = args.joint_convention == "seeed_deg"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *msg_args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "backend": "lerobot_act",
+                        "device": device,
+                        "fps": args.fps,
+                        "horizon": args.horizon,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            if self.path != "/predict_chunk":
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+
+            t_elapsed = float(req.get("policy_elapsed_s", 0.0))
+            if args.drop_after_s is not None and t_elapsed >= args.drop_after_s:
+                body = b'{"error":"SIMULATED_CLOUD_OUTAGE"}'
+                self.send_response(504)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            q_urdf = np.asarray(req.get("joint_positions", [0.0] * 6), dtype=np.float32)
+            grip_norm = float(req.get("gripper_position") if req.get("gripper_position") is not None else 0.5)
+            grip_norm = max(0.0, min(1.0, grip_norm))
+
+            if seeed_mode:
+                q_model = SEEED_DIRS * np.degrees(q_urdf)
+                g_model = grip_norm * gripper_scale
+            else:
+                q_model = q_urdf
+                g_model = grip_norm
+            state_vec = np.concatenate([q_model, np.array([g_model], dtype=np.float32)])
+            state_t = torch.from_numpy(state_vec).unsqueeze(0)
+
+            wrist_t = _decode_rgb_tensor(req.get("wrist_rgb_b64", ""))
+            front_t = _decode_rgb_tensor(req.get("front_rgb_b64", ""))
+            if wrist_t is None:
+                wrist_t = zeros_img
+            if front_t is None:
+                front_t = wrist_t if args.missing_front == "mirror" else zeros_img
+
+            t0 = time.monotonic()
+            with infer_lock, torch.inference_mode():
+                batch = pre(
+                    {
+                        "observation.state": state_t,
+                        "observation.images.agentview": front_t,
+                        "observation.images.eye_in_hand": wrist_t,
+                    }
+                )
+                act_norm = policy.predict_action_chunk(batch)
+                act = post(act_norm)
+                if device == "cuda":
+                    torch.cuda.synchronize()
+            infer_ms = (time.monotonic() - t0) * 1000.0
+
+            if args.extra_latency_ms > 0.0:
+                time.sleep(args.extra_latency_ms * 1e-3)
+
+            act_np = act[0].detach().cpu().numpy().astype(np.float32)
+            horizon = min(int(args.horizon), int(act_np.shape[0]))
+            act_np = act_np[:horizon]
+
+            if seeed_mode:
+                pos_urdf = np.radians(act_np[:, :6]) * SEEED_DIRS[None, :]
+                grip_out = np.clip(act_np[:, 6] / max(1e-3, gripper_scale), 0.0, 1.0)
+            else:
+                pos_urdf = act_np[:, :6]
+                grip_out = np.clip(act_np[:, 6], 0.0, 1.0)
+            pos_urdf = np.clip(pos_urdf, URDF_LOWER[None, :], URDF_UPPER[None, :])
+
+            done = args.max_duration_s is not None and t_elapsed >= float(args.max_duration_s)
+            resp = {
+                "joint_names": list(JOINT_NAMES),
+                "dt_s": dt_s,
+                "positions": pos_urdf.astype(float).tolist(),
+                "gripper_positions": grip_out.astype(float).tolist(),
+                "edge_capture_monotonic_ns": str(int(req["edge_capture_monotonic_ns"])),
+                "frame_seq": int(req["frame_seq"]),
+                "control_epoch": int(req["control_epoch"]),
+                "policy_id": f"lerobot_act_{device}",
+                "done": bool(done),
+                "infer_ms": round(infer_ms, 2),
+                "rx_wrist_bytes": len(req.get("wrist_rgb_b64", "")),
+                "rx_front_bytes": len(req.get("front_rgb_b64", "")),
+            }
+            body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    srv = ReusableThreadingHTTPServer((args.host, args.port), Handler)
+    print(
+        f"[lerobot_act_server] listening on http://{args.host}:{args.port} "
+        f"(device={device}, fps={args.fps}, horizon={args.horizon}, max_duration_s={args.max_duration_s})",
+        flush=True,
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Real GPU/CPU LeRobot ACT Action-Chunk HTTP Server.")
+    p.add_argument("--checkpoint", required=True, help="Path to LeRobot pretrained_model directory.")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=18765)
+    p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    p.add_argument("--fps", type=float, default=30.0)
+    p.add_argument("--horizon", type=int, default=48)
+    p.add_argument("--joint-convention", choices=("seeed_deg", "urdf_rad"), default="seeed_deg")
+    p.add_argument("--gripper-scale", type=float, default=56.6)
+    p.add_argument("--missing-front", choices=("zeros", "mirror"), default="zeros")
+    p.add_argument("--max-duration-s", type=float, default=None)
+    p.add_argument("--extra-latency-ms", type=float, default=0.0)
+    p.add_argument("--drop-after-s", type=float, default=None)
+    run_server(p.parse_args())
+
+
+if __name__ == "__main__":
+    main()

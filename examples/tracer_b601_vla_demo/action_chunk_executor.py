@@ -219,7 +219,7 @@ def main() -> None:
         elif pid == "eval_metrics":
             latest_eval = json.loads(bytes(event["value"].to_pylist()).decode("utf-8"))
         elif pid == "action_chunk":
-            raw = bytes(event["value"].to_pylist())
+            raw = event["value"].to_numpy(zero_copy_only=False).tobytes()
             try:
                 chunk = JointCommandChunk.from_bytes(raw)
                 handler.on_chunk(chunk, now_ns)

@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+# Stage 3 Live D405 Wrist Camera + Real GPU VLA/ACT Dataflow for ReBot B601-RS.
+#
+# Defaults to B601_BUS=fake (safe neural-policy dry-run with live D405 RGB frames).
+# Before switching to real powered hardware (B601_BUS=motorbridge), verify predicted
+# chunks remain safely inside VLA_WORKSPACE_BOX and launch via
+# rebot-b601-rs-dora-node/tools/run_real.sh.
+
+nodes:
+  - id: b601_arm
+    path: python
+    args: -m b601_rs_node.node
+    env:
+      ROBOT_DESCRIPTION: ../../arms/b601_rs.arm.yaml
+      B601_BUS: "fake"
+      B601_ENABLE: "1"
+      B601_GRIPPER: "1"
+    inputs:
+      tick: dora/timer/millis/20
+      joint_setpoint: arm_gate/joint_setpoint
+      stop: arm_gate/stop
+      estop: arm_gate/estop
+      release: arm_gate/release
+      end_effector: arm_gate/end_effector
+    outputs:
+      - arm_joint_state
+      - arm_status
+
+  - id: arm_gate
+    path: python
+    args: -m dora_moveit.nodes.arm_gate
+    env:
+      ROBOT_DESCRIPTION: ../../arms/b601_rs.arm.yaml
+    inputs:
+      tick: dora/timer/millis/50
+      arm_status: b601_arm/arm_status
+      setpoint_in: action_chunk_executor/setpoint_in
+      end_effector_in: action_chunk_executor/end_effector_in
+      stop_request: action_chunk_executor/stop_request
+      estop_request: action_chunk_executor/estop_request
+      release_request: action_chunk_executor/release_request
+    outputs:
+      - joint_setpoint
+      - stop
+      - estop
+      - release
+      - end_effector
+      - halt
+      - gate_status
+
+  - id: d405_wrist_camera
+    path: python
+    args: d405_camera_node.py
+    env:
+      CAMERA_DEVICE: "auto"
+      CAMERA_OUTPUT_ID: "camera_wrist_rgb"
+      CAMERA_WIDTH: "640"
+      CAMERA_HEIGHT: "480"
+      CAMERA_FPS: "30"
+    inputs:
+      tick: dora/timer/millis/66
+    outputs:
+      - camera_wrist_rgb
+
+  - id: vla_client_node
+    path: python
+    args: vla_client_node.py
+    env:
+      VLA_IMAGE_WIDTH: "320"
+      VLA_IMAGE_HEIGHT: "240"
+      VLA_JPEG_QUALITY: "80"
+      VLA_QUERY_HZ: "6.0"
+    inputs:
+      tick: dora/timer/millis/20
+      arm_joint_state: b601_arm/arm_joint_state
+      arm_status: b601_arm/arm_status
+      camera_wrist_rgb: d405_wrist_camera/camera_wrist_rgb
+      policy_context: action_chunk_executor/policy_context
+    outputs:
+      - action_chunk
+
+  - id: action_chunk_executor
+    path: python
+    args: action_chunk_executor.py
+    env:
+      VLA_ARM_ONLY: "1"
+      VLA_HANDOVER_S: "0.80"
+      VLA_MAX_VEL_RAD_S: "0.45"
+      VLA_MAX_ACC_RAD_S2: "1.5"
+      VLA_WORKSPACE_BOX: "0.15,-0.25,0.032,0.50,0.25,0.50"
+    inputs:
+      tick: dora/timer/millis/20
+      arm_joint_state: b601_arm/arm_joint_state
+      action_chunk: vla_client_node/action_chunk
+    outputs:
+      - setpoint_in
+      - end_effector_in
+      - stop_request
+      - estop_request
+      - release_request
+      - policy_context

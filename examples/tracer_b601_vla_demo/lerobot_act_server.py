@@ -92,6 +92,7 @@ def run_server(args: argparse.Namespace) -> None:
     print(f"[lerobot_act_server] Model ready on {device} (warmup={warmup_ms:.1f} ms)", flush=True)
 
     infer_lock = threading.Lock()
+    ret_anchor: dict[str, Any] = {"q0": None}
     dt_s = 1.0 / float(args.fps)
     gripper_scale = float(args.gripper_scale)
     seeed_mode = args.joint_convention == "seeed_deg"
@@ -141,6 +142,42 @@ def run_server(args: argparse.Namespace) -> None:
             q_urdf = np.asarray(req.get("joint_positions", [0.0] * 6), dtype=np.float32)
             grip_norm = float(req.get("gripper_position") if req.get("gripper_position") is not None else 0.5)
             grip_norm = max(0.0, min(1.0, grip_norm))
+
+            # Optional smooth return-to-home tail after max_duration_s so real hardware lowers cleanly to rest
+            if args.max_duration_s is not None and args.return_home_s > 0.0 and t_elapsed >= float(args.max_duration_s):
+                ret_dur = float(args.return_home_s)
+                t_ret = t_elapsed - float(args.max_duration_s)
+                with infer_lock:
+                    if ret_anchor["q0"] is None:
+                        ret_anchor["q0"] = np.clip(q_urdf, URDF_LOWER, URDF_UPPER).copy()
+                    q_start = ret_anchor["q0"]
+                h_n = int(args.horizon)
+                pos_urdf = np.zeros((h_n, 6), dtype=np.float32)
+                for k in range(h_n):
+                    u = max(0.0, min(1.0, (t_ret + k * dt_s) / max(1e-3, ret_dur)))
+                    s = u * u * (3.0 - 2.0 * u)
+                    pos_urdf[k] = (1.0 - s) * q_start
+                grip_out = np.full(h_n, grip_norm, dtype=np.float32)
+                done = t_ret >= ret_dur
+                resp = {
+                    "joint_names": list(JOINT_NAMES),
+                    "dt_s": dt_s,
+                    "positions": pos_urdf.astype(float).tolist(),
+                    "gripper_positions": grip_out.astype(float).tolist(),
+                    "edge_capture_monotonic_ns": str(int(req["edge_capture_monotonic_ns"])),
+                    "frame_seq": int(req["frame_seq"]),
+                    "control_epoch": int(req["control_epoch"]),
+                    "policy_id": f"lerobot_act_{device}_return_home",
+                    "done": bool(done),
+                    "infer_ms": 0.1,
+                }
+                body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
 
             if seeed_mode:
                 q_model = SEEED_DIRS * np.degrees(q_urdf)
@@ -239,6 +276,7 @@ def main() -> None:
     p.add_argument("--gripper-scale", type=float, default=56.6)
     p.add_argument("--missing-front", choices=("zeros", "mirror"), default="zeros")
     p.add_argument("--max-duration-s", type=float, default=None)
+    p.add_argument("--return-home-s", type=float, default=0.0)
     p.add_argument("--extra-latency-ms", type=float, default=0.0)
     p.add_argument("--drop-after-s", type=float, default=None)
     run_server(p.parse_args())

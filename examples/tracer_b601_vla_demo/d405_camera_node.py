@@ -13,6 +13,7 @@ from __future__ import annotations
 import glob
 import os
 from pathlib import Path
+import subprocess
 import time
 from typing import Optional
 
@@ -61,6 +62,17 @@ def main() -> None:
     dev = _discover_d405_yuyv_device() if dev_cfg.lower() == "auto" else dev_cfg
     if not dev:
         raise RuntimeError("No RealSense D405 YUYV color camera found; set CAMERA_DEVICE=/dev/videoN")
+
+    # Optional V4L2 manual exposure / brightness / gamma tuning (e.g. bright overhead D435i)
+    ctrls: list[str] = []
+    if os.environ.get("CAMERA_EXPOSURE"):
+        ctrls.extend(["exposure_auto=1", f"exposure_absolute={int(os.environ['CAMERA_EXPOSURE'])}"])
+    if os.environ.get("CAMERA_BRIGHTNESS"):
+        ctrls.append(f"brightness={int(os.environ['CAMERA_BRIGHTNESS'])}")
+    if os.environ.get("CAMERA_GAMMA"):
+        ctrls.append(f"gamma={int(os.environ['CAMERA_GAMMA'])}")
+    if ctrls:
+        subprocess.run(["v4l2-ctl", "-d", dev, f"--set-ctrl={','.join(ctrls)}"], check=False)
 
     cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))

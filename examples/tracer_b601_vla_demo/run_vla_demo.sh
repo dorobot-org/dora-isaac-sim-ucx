@@ -18,13 +18,17 @@ MODE="live"
 TIER="a"
 FAULT="none"
 PORT="${VLA_SERVER_PORT:-18765}"
+REMOTE_ENDPOINT=""
+ARM_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mock) MODE="mock"; shift ;;
+    --arm-only) ARM_ONLY=1; shift ;;
     --tier) TIER="$2"; shift 2 ;;
     --fault) FAULT="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
+    --endpoint) REMOTE_ENDPOINT="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -58,7 +62,11 @@ if [[ "$FAULT" == "timeout" ]]; then
   CLOUD_TIMEOUT_MS=650
 fi
 
-if [[ "$MODE" == "mock" ]]; then
+if [[ "$ARM_ONLY" == "1" ]]; then
+  FLOW="examples/tracer_b601_vla_demo/dataflow_b601_arm_only.yml"
+  WORK_DIR="work_vla_armonly_${TIER}_${FAULT}"
+  TIMEOUT_S=55
+elif [[ "$MODE" == "mock" ]]; then
   FLOW="examples/tracer_b601_vla_demo/dataflow_mock.yml"
   WORK_DIR="work_vla_mock_${TIER}_${FAULT}"
   TIMEOUT_S=55
@@ -72,50 +80,59 @@ mkdir -p "$WORK_DIR"
 REPORT="$REPO_ROOT/$WORK_DIR/vla_report.json"
 rm -f "$REPORT"
 
-# Start stateless VLA chunk server
-.venv/bin/python examples/tracer_b601_vla_demo/vla_chunk_server.py \
-  --port "$PORT" \
-  --tier "$TIER" \
-  --latency-ms "$LATENCY_MS" \
-  --jitter-ms "$JITTER_MS" \
-  --horizon "$HORIZON" \
-  --inject-stale-epoch-every "$STALE_EVERY" \
-  "${DROP_ARGS[@]}" &
-SRV_PID=$!
-
+SRV_PID=""
 DORA_PID=""
 cleanup() {
   if [[ -n "$DORA_PID" ]] && kill -0 "$DORA_PID" 2>/dev/null; then
     kill -INT "$DORA_PID" 2>/dev/null || true
     wait "$DORA_PID" 2>/dev/null || true
   fi
-  if kill -0 "$SRV_PID" 2>/dev/null; then
+  if [[ -n "$SRV_PID" ]] && kill -0 "$SRV_PID" 2>/dev/null; then
     kill -TERM "$SRV_PID" 2>/dev/null || true
     wait "$SRV_PID" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
 
-# Wait for HTTP /health ready (fail fast if server exited)
-READY=0
-for _ in $(seq 1 30); do
-  if ! kill -0 "$SRV_PID" 2>/dev/null; then
-    echo "[run_vla_demo] vla_chunk_server exited early on port $PORT" >&2
+if [[ -z "$REMOTE_ENDPOINT" ]]; then
+  # Start local stateless VLA chunk server
+  PROFILE="pick_place"
+  [[ "$ARM_ONLY" == "1" ]] && PROFILE="bench"
+  .venv/bin/python examples/tracer_b601_vla_demo/vla_chunk_server.py \
+    --port "$PORT" \
+    --profile "$PROFILE" \
+    --tier "$TIER" \
+    --latency-ms "$LATENCY_MS" \
+    --jitter-ms "$JITTER_MS" \
+    --horizon "$HORIZON" \
+    --inject-stale-epoch-every "$STALE_EVERY" \
+    "${DROP_ARGS[@]}" &
+  SRV_PID=$!
+
+  # Wait for HTTP /health ready (fail fast if server exited)
+  READY=0
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$SRV_PID" 2>/dev/null; then
+      echo "[run_vla_demo] vla_chunk_server exited early on port $PORT" >&2
+      exit 1
+    fi
+    if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$READY" != "1" ]]; then
+    echo "[run_vla_demo] vla_chunk_server failed health check on port $PORT" >&2
     exit 1
   fi
-  if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
-    READY=1
-    break
-  fi
-  sleep 0.1
-done
-if [[ "$READY" != "1" ]]; then
-  echo "[run_vla_demo] vla_chunk_server failed health check on port $PORT" >&2
-  exit 1
+  export VLA_ENDPOINT_URL="http://127.0.0.1:${PORT}/predict_chunk"
+else
+  export VLA_ENDPOINT_URL="$REMOTE_ENDPOINT"
 fi
 
-export VLA_ENDPOINT_URL="http://127.0.0.1:${PORT}/predict_chunk"
 export VLA_TIER="$TIER"
+export VLA_ARM_ONLY="$ARM_ONLY"
 export VLA_EXPECT_SAFE_HOLD="$EXPECT_SAFE_HOLD"
 export VLA_CLOUD_TIMEOUT_MS="$CLOUD_TIMEOUT_MS"
 export VLA_REPORT_PATH="$REPORT"

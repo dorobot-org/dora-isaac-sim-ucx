@@ -44,6 +44,60 @@ JOINT_NAMES = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
 LOWER_LIMITS = (-2.5307, 0.0, 0.0, -1.3962, -1.57, -2.2689)
 UPPER_LIMITS = (2.5307, 2.967, 3.14, 1.57, 1.57, 2.2689)
 
+# Pure-NumPy ReBot B601-RS base-frame FK (matches arms/b601_rs.arm.yaml tool=[0,0,0.16621])
+_B601_CHAIN = (
+    ((-0.00034283, -0.00098683, 0.075), (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+    ((0.020343, 0.027237, 0.07), (-math.pi / 2.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ((-0.236, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+    ((0.228, -0.072746, 0.0045), (0.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+    ((0.087, -0.048, -0.03075), (-math.pi / 2.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+    ((0.0365, 0.0, 0.048), (0.0, math.pi / 2.0, 0.0), (0.0, 0.0, -1.0)),
+)
+
+
+def _rot_xyz(rpy: tuple[float, float, float]) -> np.ndarray:
+    rx, ry, rz = rpy
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    mx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
+    my = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+    mz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+    return mz @ my @ mx
+
+
+def _rot_z(theta: float) -> np.ndarray:
+    c, s = math.cos(theta), math.sin(theta)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def b601_tool_xyz(q: np.ndarray) -> np.ndarray:
+    """Return B601-RS fingertip tool position (x, y, z) in arm base frame."""
+    t = np.eye(4, dtype=np.float64)
+    for qi, (xyz, rpy, axis) in zip(q, _B601_CHAIN):
+        tf = np.eye(4, dtype=np.float64)
+        tf[:3, :3] = _rot_xyz(rpy)
+        tf[:3, 3] = xyz
+        tr = np.eye(4, dtype=np.float64)
+        tr[:3, :3] = _rot_z(float(qi) * float(axis[2]))
+        t = t @ tf @ tr
+    return (t @ np.array([0.0, 0.0, 0.16621, 1.0]))[:3]
+
+
+def _make_workspace_guard(box_spec: str):
+    vals = [float(v.strip()) for v in box_spec.split(",") if v.strip()]
+    if len(vals) != 6:
+        raise ValueError(f"VLA_WORKSPACE_BOX must have 6 comma-separated floats, got {box_spec!r}")
+    xmin, ymin, zmin, xmax, ymax, zmax = vals
+
+    def check(q: np.ndarray) -> tuple[bool, str]:
+        x, y, z = b601_tool_xyz(q)
+        if not (xmin <= x <= xmax and ymin <= y <= ymax and zmin <= z <= zmax):
+            return False, f"tool=({x:.3f},{y:.3f},{z:.3f})_outside_box"
+        return True, ""
+
+    return check
+
 
 def _json_arr(obj: Any) -> pa.Array:
     raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -60,10 +114,15 @@ def main() -> None:
 
     target_x = float(os.environ.get("VLA_TARGET_X_M") or "0.64")
     tier = (os.environ.get("VLA_TIER") or "a").strip()
+    arm_only = (os.environ.get("VLA_ARM_ONLY") or "0").strip() == "1"
     expect_safe_hold = (os.environ.get("VLA_EXPECT_SAFE_HOLD") or "0").strip() == "1"
     cloud_timeout_ms = float(os.environ.get("VLA_CLOUD_TIMEOUT_MS") or "900.0")
     handover_duration_s = float(os.environ.get("VLA_HANDOVER_S") or "0.40")
     blend_steps = int(os.environ.get("VLA_BLEND_STEPS") or "5")
+    max_vel = float(os.environ.get("VLA_MAX_VEL_RAD_S") or "1.2")
+    max_acc = float(os.environ.get("VLA_MAX_ACC_RAD_S2") or "4.0")
+    workspace_box = (os.environ.get("VLA_WORKSPACE_BOX") or "").strip()
+    ws_guard = _make_workspace_guard(workspace_box) if workspace_box else None
     report_path_str = (os.environ.get("VLA_REPORT_PATH") or "").strip()
     report_path = Path(report_path_str) if report_path_str else None
     max_duration_s = float(os.environ.get("VLA_TIMEOUT_S") or "65.0")
@@ -76,12 +135,12 @@ def main() -> None:
         handover_duration_s=handover_duration_s,
         handover_blend_steps=blend_steps,
         cloud_timeout_ms=cloud_timeout_ms,
-        max_vel_rad_s=1.2,
-        max_acc_rad_s2=4.0,
-        safe_hold_max_vel_rad_s=0.5,
-        safe_hold_max_acc_rad_s2=1.0,
+        max_vel_rad_s=max_vel,
+        max_acc_rad_s2=max_acc,
+        safe_hold_max_vel_rad_s=min(0.5, max_vel),
+        safe_hold_max_acc_rad_s2=min(1.0, max_acc),
     )
-    handler = ActionChunkHandler(cfg, control_epoch=1)
+    handler = ActionChunkHandler(cfg, control_epoch=1, workspace_check_fn=ws_guard)
 
     node = Node()
     t0 = time.monotonic()
@@ -114,13 +173,15 @@ def main() -> None:
         stage = new_stage
         stage_t0 = now
 
-    def publish_context(active: bool, *, policy_t0_ns: int = 0) -> None:
+    def publish_context(active: bool, *, policy_t0_ns: int = 0, q_initial: Optional[np.ndarray] = None) -> None:
         ctx = {
             "active": bool(active),
             "control_epoch": handler.control_epoch,
             "policy_t0_ns": str(int(policy_t0_ns)),
             "base_xy_yaw": list(base_xy_yaw) if base_xy_yaw is not None else [0.0, 0.0, 0.0],
         }
+        if q_initial is not None:
+            ctx["arm_q_initial"] = [round(float(v), 5) for v in q_initial]
         node.send_output("policy_context", _json_arr(ctx))
 
     for event in node:
@@ -169,7 +230,18 @@ def main() -> None:
             last_tick_mono = now
 
             if stage == "WAIT_READY":
-                if arm_q is not None and chassis_state is not None and chassis_state.get("valid") and base_xy_yaw is not None:
+                if arm_only:
+                    if arm_q is not None:
+                        q_init = np.clip(arm_q, LOWER_LIMITS, UPPER_LIMITS)
+                        handler.arm_policy(
+                            control_epoch=1,
+                            q_initial=q_init,
+                            now_mono_ns=now_ns,
+                            gripper_initial=None,
+                        )
+                        publish_context(True, policy_t0_ns=now_ns, q_initial=q_init)
+                        enter_stage("VLA_POLICY")
+                elif arm_q is not None and chassis_state is not None and chassis_state.get("valid") and base_xy_yaw is not None:
                     node.send_output("arm", _json_arr({"arm": True}))
                     publish_context(False)
                     enter_stage("APPROACH")

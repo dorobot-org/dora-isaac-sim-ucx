@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import math
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -203,11 +203,18 @@ class ActionChunkHandler:
       4. ``StartUpOp`` smoothstep takeover and rate/accel-limited fail-closed Safe-Hold
     """
 
-    def __init__(self, config: ActionChunkConfig, *, control_epoch: int = 1) -> None:
+    def __init__(
+        self,
+        config: ActionChunkConfig,
+        *,
+        control_epoch: int = 1,
+        workspace_check_fn: Optional[Callable[[np.ndarray], Tuple[bool, str]]] = None,
+    ) -> None:
         self.config = config
         self._lower = np.asarray(config.lower_limits, dtype=np.float64)
         self._upper = np.asarray(config.upper_limits, dtype=np.float64)
         self._n = len(config.joint_names)
+        self._workspace_check_fn = workspace_check_fn
 
         self.control_epoch: int = int(control_epoch)
         self.state: str = "IDLE"
@@ -440,5 +447,18 @@ class ActionChunkHandler:
                 s = _smoothstep(u_to)
                 q_raw = (1.0 - s) * self._takeover_q0 + s * q_raw
 
+        # Optional edge FK workspace-box guard BEFORE committing command to _cmd_q
+        if self._workspace_check_fn is not None:
+            q_cand = np.clip(q_raw, self._lower, self._upper)
+            ok_ws, ws_reason = self._workspace_check_fn(q_cand)
+            if not ok_ws:
+                self._enter_safe_hold(f"WORKSPACE_VIOLATION:{ws_reason}")
+                return self.step(q_measured, now_mono_ns, dt)
+
         q_out = self._rate_limit(q_raw, dt, max_v=self.config.max_vel_rad_s, max_a=self.config.max_acc_rad_s2)
+        if self._workspace_check_fn is not None:
+            ok_ws, ws_reason = self._workspace_check_fn(q_out)
+            if not ok_ws:
+                self._enter_safe_hold(f"WORKSPACE_VIOLATION:{ws_reason}")
+                return self.step(q_measured, now_mono_ns, dt)
         return ChunkStepOutput(q_out, self._cmd_gripper, self.state, None, chunk.frame_seq, step_f)

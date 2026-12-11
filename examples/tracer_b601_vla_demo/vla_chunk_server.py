@@ -26,7 +26,7 @@ import math
 import random
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -189,8 +189,68 @@ class ScriptedPickPlaceOracle:
         return pos, grip, done
 
 
+class BenchSafeOracle:
+    """Gentle stationary bench-top B601-RS trajectory strictly inside the real workspace box.
+
+    Starts smoothly from the arm's measured initial pose, visits ``ready`` and gentle
+    left/right/up waypoints with slow gripper open/close, and returns cleanly to ``home``.
+    Peak joint speed stays under ~0.28 rad/s for safe Stage 1/2 bench-top validation.
+    """
+
+    POSE_READY = np.array([0.0, 0.52, 0.36, 0.16, 0.0, 0.0], dtype=float)
+    POSE_LEFT = np.array([0.18, 0.52, 0.36, 0.16, 0.0, 0.0], dtype=float)
+    POSE_RIGHT = np.array([-0.18, 0.52, 0.36, 0.16, 0.0, 0.0], dtype=float)
+    POSE_UP = np.array([0.0, 0.62, 0.26, 0.16, 0.0, 0.0], dtype=float)
+
+    def sample_chunk(
+        self,
+        q_initial: Sequence[float],
+        t_capture_s: float,
+        *,
+        horizon: int = 32,
+        dt_s: float = 0.02,
+    ) -> Tuple[np.ndarray, np.ndarray, bool]:
+        q0 = np.clip(np.asarray(q_initial, dtype=float), _JOINT_LB, _JOINT_UB)
+        segs_raw = [
+            (2.8, q0, self.POSE_READY, 0.85),
+            (0.6, self.POSE_READY, self.POSE_READY, 0.85),
+            (2.0, self.POSE_READY, self.POSE_LEFT, 0.85),
+            (1.4, self.POSE_LEFT, self.POSE_LEFT, 0.20),
+            (2.4, self.POSE_LEFT, self.POSE_RIGHT, 0.20),
+            (1.4, self.POSE_RIGHT, self.POSE_RIGHT, 0.85),
+            (1.8, self.POSE_RIGHT, self.POSE_UP, 0.85),
+            (1.6, self.POSE_UP, self.POSE_READY, 0.85),
+            (2.8, self.POSE_READY, POSE_HOME, 0.85),
+        ]
+        timeline: List[Tuple[float, float, np.ndarray, np.ndarray, float]] = []
+        t = 0.0
+        for dur, qa, qb, g in segs_raw:
+            timeline.append((t, t + dur, qa, qb, g))
+            t += dur
+        total_dur = timeline[-1][1]
+
+        pos = np.zeros((horizon, 6), dtype=np.float64)
+        grip = np.zeros(horizon, dtype=np.float64)
+        for k in range(horizon):
+            tk = max(0.0, t_capture_s + k * dt_s)
+            if tk >= total_dur:
+                pos[k] = timeline[-1][3]
+                grip[k] = timeline[-1][4]
+                continue
+            for t0, t1, qa, qb, g in timeline:
+                if t0 <= tk <= t1:
+                    u = _smoothstep((tk - t0) / max(1e-6, t1 - t0))
+                    pos[k] = qa + u * (qb - qa)
+                    grip[k] = g
+                    break
+
+        done = (t_capture_s + (horizon - 1) * dt_s) >= (total_dur + 0.2)
+        return pos, grip, done
+
+
 def run_server(args: argparse.Namespace) -> None:
     oracle = ScriptedPickPlaceOracle()
+    bench_oracle = BenchSafeOracle()
     rng = random.Random(args.seed)
     req_counter = {"n": 0}
     counter_lock = threading.Lock()
@@ -241,10 +301,16 @@ def run_server(args: argparse.Namespace) -> None:
             if delay_ms > 0.0:
                 time.sleep(delay_ms * 1e-3)
 
-            base_xy_yaw = tuple(float(v) for v in req.get("base_xy_yaw", [0.64, 0.0, 0.0]))
-            pos, grip, done = oracle.sample_chunk(
-                base_xy_yaw, t_elapsed, horizon=args.horizon, dt_s=args.dt_s
-            )
+            if args.profile == "bench":
+                q_init = req.get("arm_q_initial") or req.get("joint_positions") or POSE_HOME.tolist()
+                pos, grip, done = bench_oracle.sample_chunk(
+                    q_init, t_elapsed, horizon=args.horizon, dt_s=args.dt_s
+                )
+            else:
+                base_xy_yaw = tuple(float(v) for v in req.get("base_xy_yaw", [0.64, 0.0, 0.0]))
+                pos, grip, done = oracle.sample_chunk(
+                    base_xy_yaw, t_elapsed, horizon=args.horizon, dt_s=args.dt_s
+                )
 
             epoch_out = int(req["control_epoch"])
             if args.inject_stale_epoch_every > 0 and (req_num % args.inject_stale_epoch_every == 0):
@@ -277,7 +343,7 @@ def run_server(args: argparse.Namespace) -> None:
     srv = ReusableThreadingHTTPServer((args.host, args.port), Handler)
     print(
         f"[vla_chunk_server] listening on http://{args.host}:{args.port} "
-        f"(tier={args.tier}, latency={args.latency_ms}ms +/- {args.jitter_ms}ms, "
+        f"(profile={args.profile}, tier={args.tier}, latency={args.latency_ms}ms +/- {args.jitter_ms}ms, "
         f"horizon={args.horizon}, drop_after_s={args.drop_after_s}, "
         f"stale_every={args.inject_stale_epoch_every})",
         flush=True,
@@ -295,6 +361,7 @@ def main() -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=18765)
     p.add_argument("--tier", choices=("a", "b"), default="a")
+    p.add_argument("--profile", choices=("pick_place", "bench"), default="pick_place")
     p.add_argument("--latency-ms", type=float, default=20.0)
     p.add_argument("--jitter-ms", type=float, default=5.0)
     p.add_argument("--horizon", type=int, default=32)

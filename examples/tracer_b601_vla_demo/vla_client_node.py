@@ -87,6 +87,7 @@ def main() -> None:
                 "control_epoch": int(ctx["control_epoch"]),
                 "policy_elapsed_s": round(policy_elapsed_s, 4),
                 "joint_positions": q_copy,
+                "arm_q_initial": ctx.get("arm_q_initial"),
                 "base_xy_yaw": ctx["base_xy_yaw"],
                 "front_rgb_b64": _encode_thumb_png_b64(f_copy) if f_copy is not None else "",
                 "wrist_rgb_b64": _encode_thumb_png_b64(w_copy) if w_copy is not None else "",

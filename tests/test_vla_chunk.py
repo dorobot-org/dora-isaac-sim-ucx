@@ -223,3 +223,32 @@ def test_repeated_terminal_done_chunks_complete_cleanly():
         if out.state == "DONE":
             break
     assert h.state == "DONE"
+
+
+def test_workspace_guard_trips_safe_hold_before_emitting_out_of_box_command():
+    def guard(q: np.ndarray):
+        if float(q[1]) > 0.5:
+            return False, "z_below_table"
+        return True, ""
+
+    cfg = ActionChunkConfig(
+        joint_names=JOINTS,
+        lower_limits=LOWER,
+        upper_limits=UPPER,
+        control_dt_s=0.02,
+        handover_duration_s=0.02,
+        handover_blend_steps=2,
+        cloud_timeout_ms=500.0,
+    )
+    h = ActionChunkHandler(cfg, control_epoch=7, workspace_check_fn=guard)
+    t_ns = 60_000_000_000
+    q0 = np.zeros(6)
+    h.arm_policy(control_epoch=7, q_initial=q0, now_mono_ns=t_ns)
+
+    # Chunk immediately commands joint2=1.0 (> 0.5 guard threshold)
+    bad = _linear_chunk(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]), np.array([0.0, 1.2, 0.0, 0.0, 0.0, 0.0]), capture_ns=t_ns, frame_seq=1)
+    assert h.on_chunk(bad, t_ns + 40_000_000)[0]
+    out = h.step(q0, t_ns + 60_000_000)
+    assert out.state == "SAFE_HOLD"
+    assert out.fault == "WORKSPACE_VIOLATION:z_below_table"
+    assert out.positions[1] <= 0.5

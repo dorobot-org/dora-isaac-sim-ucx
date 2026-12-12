@@ -252,3 +252,39 @@ def test_workspace_guard_trips_safe_hold_before_emitting_out_of_box_command():
     assert out.state == "SAFE_HOLD"
     assert out.fault == "WORKSPACE_VIOLATION:z_below_table"
     assert out.positions[1] <= 0.5
+
+
+def test_rate_limiter_brakes_without_overshoot_or_limit_cycle():
+    """Verify _rate_limit brakes smoothly onto a step target without bang-bang oscillation."""
+    cfg = ActionChunkConfig(
+        joint_names=JOINTS,
+        lower_limits=LOWER,
+        upper_limits=UPPER,
+        control_dt_s=0.02,
+        handover_duration_s=0.02,
+        handover_blend_steps=0,
+        max_vel_rad_s=0.65,
+        max_acc_rad_s2=2.2,
+        cloud_timeout_ms=5000.0,
+    )
+    h = ActionChunkHandler(cfg, control_epoch=7)
+    t_ns = 70_000_000_000
+    h.arm_policy(control_epoch=7, q_initial=np.zeros(6), now_mono_ns=t_ns)
+
+    target = np.array([0.0, 0.30, 0.25, -0.15, 0.0, 0.0])
+    chunk = _linear_chunk(target, target, capture_ns=t_ns, frame_seq=1, horizon=120)
+    assert h.on_chunk(chunk, t_ns + 20_000_000)[0]
+
+    traj = []
+    q = np.zeros(6)
+    for k in range(1, 100):
+        out = h.step(q, t_ns + (k + 1) * 20_000_000)
+        q = out.positions
+        traj.append(q.copy())
+    traj_arr = np.asarray(traj)
+
+    # Zero overshoot (< 0.002 rad = 0.11 deg) and zero steady-state ripple (< 0.001 rad)
+    assert float(np.max(traj_arr[:, 1]) - target[1]) < 0.002
+    assert float(np.min(traj_arr[:, 3]) - target[3]) > -0.002
+    assert float(np.ptp(traj_arr[60:, 1])) < 0.001
+    assert abs(float(traj_arr[-1, 1] - target[1])) < 0.002

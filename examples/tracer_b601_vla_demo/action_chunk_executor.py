@@ -297,7 +297,7 @@ def main() -> None:
                 node.send_output("setpoint_in", encode(sp))
 
                 if out.gripper_position is not None and (
-                    last_sent_gripper is None or abs(out.gripper_position - last_sent_gripper) >= 0.15
+                    last_sent_gripper is None or abs(out.gripper_position - last_sent_gripper) >= 0.05
                 ):
                     cmd_g = EndEffectorCommand(id=f"vla-ee-{ee_seq}", position=float(out.gripper_position), effort=None)
                     ee_seq += 1

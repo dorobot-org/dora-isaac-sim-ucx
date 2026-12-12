@@ -28,7 +28,12 @@ from PIL import Image
 import torch
 
 JOINT_NAMES = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
-# Seeed LeRobot B601-RS sign convention vs URDF (see rebot-b601-rs-dora-node config/b601_rs.hw.yaml)
+# Seeed LeRobot B601-RS sign & gravity-sag conventions vs URDF:
+#   - observation.state is recorded in URDF-sign degrees (+1 on all 6 joints), gripper in [0..269.6]
+#   - action is commanded in Seeed motor-sign degrees ([+1, +1, -1, -1, -1, +1]), gripper in [0..56.6]
+#   - optional affine inverse state_deg = (action_deg - c) / m compensates gravity-sag bias when
+#     replaying teleop-collected datasets on a gravity-compensated controller (B601_GRAVITY=1).
+STATE_DIRS = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
 SEEED_DIRS = np.array([1.0, 1.0, -1.0, -1.0, -1.0, 1.0], dtype=np.float32)
 URDF_LOWER = np.array([-2.5307, 0.0, 0.0, -1.3962, -1.57, -2.2689], dtype=np.float32)
 URDF_UPPER = np.array([2.5307, 2.967, 3.14, 1.57, 1.57, 2.2689], dtype=np.float32)
@@ -94,6 +99,47 @@ def run_server(args: argparse.Namespace) -> None:
     wrist_key = "observation.images.camera2" if "observation.images.camera2" in in_feats else "observation.images.eye_in_hand"
     task_prompt = args.task
 
+    # Optional 4-tag ArUco homography warp for front/agentview camera alignment to training calibration.json
+    warp_ref: Optional[dict[str, tuple[float, float]]] = None
+    warp_state: dict[str, Any] = {"H": None}
+    if args.warp_ref:
+        ref_data = json.loads(Path(args.warp_ref).read_text(encoding="utf-8"))
+        cams = ref_data.get("cameras", {})
+        if "agentview" in cams and len(cams["agentview"]) >= 4:
+            warp_ref = {str(k): (float(v[0]), float(v[1])) for k, v in cams["agentview"].items()}
+            print(f"[lerobot_vla_server] ArUco homography warp armed ({len(warp_ref)} ref landmarks)", flush=True)
+
+    debug_dir = Path(args.debug_dir) if args.debug_dir else None
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+    req_counter = {"n": 0}
+
+    def _maybe_warp_front(front_t: torch.Tensor) -> torch.Tensor:
+        if warp_ref is None:
+            return front_t
+        import cv2  # noqa: PLC0415
+
+        rgb = (front_t[0].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        if warp_state["H"] is None:
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            adict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+            corners, ids, _ = cv2.aruco.ArucoDetector(adict, cv2.aruco.DetectorParameters()).detectMarkers(bgr)
+            if ids is not None:
+                found = {str(int(m)): c[0].mean(axis=0) for c, m in zip(corners, ids.flatten())}
+                common = [k for k in warp_ref if k in found]
+                if len(common) >= 4:
+                    src = np.array([found[k] for k in common], dtype=np.float32)
+                    dst = np.array([warp_ref[k] for k in common], dtype=np.float32)
+                    H, _ = cv2.findHomography(src, dst)
+                    if H is not None:
+                        warp_state["H"] = H
+                        print(f"[lerobot_vla_server] Locked 4-tag homography using IDs {sorted(common)}", flush=True)
+        H = warp_state["H"]
+        if H is None:
+            return front_t
+        warped = cv2.warpPerspective(rgb, H, (rgb.shape[1], rgb.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+        return torch.from_numpy(warped.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).contiguous()
+
     def _build_obs(state_t: torch.Tensor, front_t: torch.Tensor, wrist_t: torch.Tensor) -> dict[str, Any]:
         obs: dict[str, Any] = {
             "observation.state": state_t,
@@ -124,7 +170,20 @@ def run_server(args: argparse.Namespace) -> None:
     ret_anchor: dict[str, Any] = {"q0": None}
     dt_s = 1.0 / float(args.fps)
     gripper_scale = float(args.gripper_scale)
+    state_gripper_scale = float(args.state_gripper_scale)
     seeed_mode = args.joint_convention == "seeed_deg"
+    act_m = (
+        np.array([float(v) for v in args.state_action_m.split(",")], dtype=np.float32)
+        if args.state_action_m
+        else None
+    )
+    act_c = (
+        np.array([float(v) for v in args.state_action_c.split(",")], dtype=np.float32)
+        if args.state_action_c
+        else None
+    )
+    if act_m is not None and act_c is not None:
+        print(f"[lerobot_vla_server] Applying inverse state_action_map m={act_m.tolist()} c={act_c.tolist()}", flush=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *msg_args: Any) -> None:
@@ -209,8 +268,8 @@ def run_server(args: argparse.Namespace) -> None:
                 return
 
             if seeed_mode:
-                q_model = SEEED_DIRS * np.degrees(q_urdf)
-                g_model = grip_norm * gripper_scale
+                q_model = STATE_DIRS * np.degrees(q_urdf)
+                g_model = grip_norm * state_gripper_scale
             else:
                 q_model = q_urdf
                 g_model = grip_norm
@@ -223,6 +282,8 @@ def run_server(args: argparse.Namespace) -> None:
                 wrist_t = zeros_img
             if front_t is None:
                 front_t = wrist_t if args.missing_front == "mirror" else zeros_img
+            else:
+                front_t = _maybe_warp_front(front_t)
 
             t0 = time.monotonic()
             with infer_lock, torch.inference_mode():
@@ -240,8 +301,29 @@ def run_server(args: argparse.Namespace) -> None:
             horizon = min(int(args.horizon), int(act_np.shape[0]))
             act_np = act_np[:horizon]
 
+            if args.log_trajectory or debug_dir is not None:
+                req_counter["n"] += 1
+                rn = req_counter["n"]
+                if args.log_trajectory:
+                    print(
+                        f"[vla_traj] #{rn:02d} t={t_elapsed:5.2f}s infer={infer_ms:5.1f}ms "
+                        f"st={np.round(state_vec, 1).tolist()} -> "
+                        f"a0={np.round(act_np[0], 1).tolist()} aEnd={np.round(act_np[-1], 1).tolist()}",
+                        flush=True,
+                    )
+                if debug_dir is not None and (rn == 1 or rn % 5 == 0):
+                    Image.fromarray((front_t[0].permute(1, 2, 0).numpy() * 255).clip(0, 255).astype(np.uint8)).save(
+                        debug_dir / f"req_{rn:03d}_t{t_elapsed:04.1f}s_front.jpg", quality=85
+                    )
+                    Image.fromarray((wrist_t[0].permute(1, 2, 0).numpy() * 255).clip(0, 255).astype(np.uint8)).save(
+                        debug_dir / f"req_{rn:03d}_t{t_elapsed:04.1f}s_wrist.jpg", quality=85
+                    )
+
             if seeed_mode:
-                pos_urdf = np.radians(act_np[:, :6]) * SEEED_DIRS[None, :]
+                if act_m is not None and act_c is not None:
+                    pos_urdf = np.radians((act_np[:, :6] - act_c[None, :]) / act_m[None, :])
+                else:
+                    pos_urdf = np.radians(act_np[:, :6]) * SEEED_DIRS[None, :]
                 grip_out = np.clip(act_np[:, 6] / max(1e-3, gripper_scale), 0.0, 1.0)
             else:
                 pos_urdf = act_np[:, :6]
@@ -298,12 +380,23 @@ def main() -> None:
     p.add_argument("--fps", type=float, default=30.0)
     p.add_argument("--horizon", type=int, default=48)
     p.add_argument("--joint-convention", choices=("seeed_deg", "urdf_rad"), default="seeed_deg")
-    p.add_argument("--gripper-scale", type=float, default=56.6)
+    p.add_argument("--gripper-scale", type=float, default=56.6, help="Action gripper full-open scale.")
+    p.add_argument(
+        "--state-gripper-scale",
+        type=float,
+        default=269.6,
+        help="Observation state gripper full-open scale (e.g. 269.6 for B601-RS datasets).",
+    )
     p.add_argument("--missing-front", choices=("zeros", "mirror"), default="zeros")
     p.add_argument("--max-duration-s", type=float, default=None)
     p.add_argument("--return-home-s", type=float, default=0.0)
     p.add_argument("--extra-latency-ms", type=float, default=0.0)
     p.add_argument("--drop-after-s", type=float, default=None)
+    p.add_argument("--warp-ref", default="", help="Optional calibration.json path for 4-tag ArUco front-view warp.")
+    p.add_argument("--state-action-m", default="", help="Optional 6 comma-separated slopes m for state=(action-c)/m.")
+    p.add_argument("--state-action-c", default="", help="Optional 6 comma-separated offsets c for state=(action-c)/m.")
+    p.add_argument("--log-trajectory", action="store_true", help="Log per-query state and predicted chunk endpoints.")
+    p.add_argument("--debug-dir", default="", help="Optional directory to save sampled received front/wrist frames.")
     run_server(p.parse_args())
 
 

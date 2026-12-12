@@ -337,12 +337,18 @@ class ActionChunkHandler:
         return True, None
 
     def _rate_limit(self, q_raw: np.ndarray, dt_s: float, *, max_v: float, max_a: float) -> np.ndarray:
-        """Enforce smooth per-joint velocity and acceleration limits."""
+        """Enforce smooth per-joint velocity and acceleration limits without overshoot."""
         assert self._cmd_q is not None
         q_clamped = np.clip(q_raw, self._lower, self._upper)
         if dt_s <= 1e-6:
             return self._cmd_q.copy()
-        v_des = np.clip((q_clamped - self._cmd_q) / dt_s, -max_v, max_v)
+        err = q_clamped - self._cmd_q
+        abs_err = np.abs(err)
+        # Time-optimal braking envelope (with 15% discrete-tick margin) so _cmd_q never
+        # overshoots q_clamped and enters a bang-bang limit cycle.
+        v_brake = 0.85 * np.sqrt(2.0 * max_a * abs_err)
+        v_mag = np.minimum(np.minimum(abs_err / dt_s, v_brake), max_v)
+        v_des = np.sign(err) * v_mag
         dv = np.clip(v_des - self._cmd_v, -max_a * dt_s, max_a * dt_s)
         v_new = np.clip(self._cmd_v + dv, -max_v, max_v)
         q_new = np.clip(self._cmd_q + v_new * dt_s, self._lower, self._upper)

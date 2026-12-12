@@ -109,6 +109,78 @@ def run_server(args: argparse.Namespace) -> None:
             warp_ref = {str(k): (float(v[0]), float(v[1])) for k, v in cams["agentview"].items()}
             print(f"[lerobot_vla_server] ArUco homography warp armed ({len(warp_ref)} ref landmarks)", flush=True)
 
+    # Optional pre-grasp staging table (image pixel -> URDF-deg pre-grasp pose) for hybrid planner -> VLA handover
+    staging_pts: Optional[np.ndarray] = None
+    staging_poses: Optional[np.ndarray] = None
+    staging_max_extrap: float = 100.0
+    staging_state: dict[str, Any] = {
+        "q0": None,
+        "q_stage": None,
+        "g_stage": 0.95,
+        "locked": False,
+        "servo_q": None,
+        "servo_done": False,
+        "servo_steps": 0,
+        "grasp_t0": None,
+        "grasp_q": None,
+    }
+    if args.staging_table:
+        st_data = json.loads(Path(args.staging_table).read_text(encoding="utf-8"))
+        staging_pts = np.asarray(st_data["points"], dtype=np.float64)
+        staging_poses = np.asarray(st_data["poses"], dtype=np.float64)
+        staging_max_extrap = float(st_data.get("max_extrapolation_px", 100.0))
+        print(
+            f"[lerobot_vla_server] Hybrid pre-grasp staging armed ({len(staging_pts)} poses, "
+            f"stage_duration_s={args.stage_duration_s:.1f}s)",
+            flush=True,
+        )
+
+    def _detect_and_lock_stage(front_t: torch.Tensor, q_urdf: np.ndarray) -> bool:
+        if staging_pts is None or staging_poses is None:
+            return False
+        if staging_state["locked"]:
+            return staging_state["q_stage"] is not None
+        import cv2  # noqa: PLC0415
+
+        rgb = (front_t[0].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        mask = cv2.inRange(hsv, (0, 55, 90), (14, 255, 255)) | cv2.inRange(hsv, (168, 55, 90), (180, 255, 255))
+        mask[:120, :] = 0
+        cnt, _, stats, cents = cv2.connectedComponentsWithStats(mask)
+        best = max(
+            (i for i in range(1, cnt) if stats[i, cv2.CC_STAT_AREA] >= 250),
+            key=lambda i: stats[i, cv2.CC_STAT_AREA],
+            default=None,
+        )
+        staging_state["locked"] = True
+        if best is None:
+            print("[lerobot_vla_server] Staging: no red target detected; falling back directly to VLA", flush=True)
+            return False
+        px, py = float(cents[best][0]), float(cents[best][1])
+        dists = np.hypot(staging_pts[:, 0] - px, staging_pts[:, 1] - py)
+        order = np.argsort(dists)[:3]
+        nn_d = float(dists[order[0]])
+        if nn_d > staging_max_extrap:
+            print(
+                f"[lerobot_vla_server] Staging refused: target ({px:.1f},{py:.1f}) is {nn_d:.1f}px "
+                f"> {staging_max_extrap:.0f}px from coverage; falling back to VLA",
+                flush=True,
+            )
+            return False
+        w = 1.0 / np.maximum(dists[order], 1e-3)
+        pose_deg = (w[:, None] * staging_poses[order]).sum(axis=0) / w.sum()
+        q_stage = np.clip(np.radians(pose_deg[:6]).astype(np.float32), URDF_LOWER, URDF_UPPER)
+        g_stage = float(np.clip(pose_deg[6] / max(1e-3, state_gripper_scale), 0.75, 1.0)) if len(pose_deg) >= 7 else 0.95
+        staging_state["q0"] = np.clip(q_urdf, URDF_LOWER, URDF_UPPER).copy()
+        staging_state["q_stage"] = q_stage
+        staging_state["g_stage"] = g_stage
+        print(
+            f"[lerobot_vla_server] Locked pre-grasp stage target=({px:.1f},{py:.1f}) nn={nn_d:.1f}px "
+            f"q_stage_deg={np.round(np.degrees(q_stage), 1).tolist()} g={g_stage:.2f}",
+            flush=True,
+        )
+        return True
+
     debug_dir = Path(args.debug_dir) if args.debug_dir else None
     if debug_dir is not None:
         debug_dir.mkdir(parents=True, exist_ok=True)
@@ -239,7 +311,7 @@ def run_server(args: argparse.Namespace) -> None:
                     if ret_anchor["q0"] is None:
                         ret_anchor["q0"] = np.clip(q_urdf, URDF_LOWER, URDF_UPPER).copy()
                     q_start = ret_anchor["q0"]
-                h_n = int(args.horizon)
+                h_n = int(args.horizon) + max(0, int(args.chunk_tail_pad))
                 pos_urdf = np.zeros((h_n, 6), dtype=np.float32)
                 for k in range(h_n):
                     u = max(0.0, min(1.0, (t_ret + k * dt_s) / max(1e-3, ret_dur)))
@@ -285,6 +357,186 @@ def run_server(args: argparse.Namespace) -> None:
             else:
                 front_t = _maybe_warp_front(front_t)
 
+            # Optional Phase 1: open-first arched pre-grasp staging before seamless Cloud VLA handover
+            if staging_pts is not None and t_elapsed < float(args.stage_duration_s):
+                with infer_lock:
+                    staged = _detect_and_lock_stage(front_t, q_urdf)
+                if staged:
+                    q0 = staging_state["q0"]
+                    q_st = staging_state["q_stage"]
+                    g_st = float(staging_state["g_stage"])
+                    # Arched hover waypoint (15 deg higher on joint2, 8 deg less on joint3) to approach from above
+                    q_hover = q_st.copy()
+                    q_hover[1] = max(float(URDF_LOWER[1]), float(q_st[1]) - math.radians(15.0))
+                    q_hover[2] = max(float(URDF_LOWER[2]), float(q_st[2]) - math.radians(8.0))
+                    t_total = max(2.0, float(args.stage_duration_s))
+                    t_hover = 0.60 * t_total
+                    t_descend = 0.88 * t_total
+                    h_n = int(args.horizon) + max(0, int(args.chunk_tail_pad))
+                    pos_urdf = np.zeros((h_n, 6), dtype=np.float32)
+                    grip_out = np.zeros(h_n, dtype=np.float32)
+                    for k in range(h_n):
+                        tk = t_elapsed + k * dt_s
+                        # Open gripper early (first 1.0 s) so fingers never plow the object
+                        ug = max(0.0, min(1.0, tk / 1.0))
+                        grip_out[k] = grip_norm + (g_st - grip_norm) * (ug * ug * (3.0 - 2.0 * ug))
+                        if tk <= t_hover:
+                            u = max(0.0, min(1.0, tk / max(1e-3, t_hover)))
+                            s = u * u * (3.0 - 2.0 * u)
+                            pos_urdf[k] = (1.0 - s) * q0 + s * q_hover
+                        elif tk <= t_descend:
+                            u = max(0.0, min(1.0, (tk - t_hover) / max(1e-3, t_descend - t_hover)))
+                            s = u * u * (3.0 - 2.0 * u)
+                            pos_urdf[k] = (1.0 - s) * q_hover + s * q_st
+                        else:
+                            pos_urdf[k] = q_st
+                    resp = {
+                        "joint_names": list(JOINT_NAMES),
+                        "dt_s": dt_s,
+                        "positions": pos_urdf.astype(float).tolist(),
+                        "gripper_positions": grip_out.astype(float).tolist(),
+                        "edge_capture_monotonic_ns": str(int(req["edge_capture_monotonic_ns"])),
+                        "frame_seq": int(req["frame_seq"]),
+                        "control_epoch": int(req["control_epoch"]),
+                        "policy_id": f"hybrid_stage_{pol_type}",
+                        "done": False,
+                        "infer_ms": 0.5,
+                    }
+                    body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+            # Optional Phase 1.5: closed-loop wrist-camera visual servo to center the red block between the open fingers
+            if (
+                args.wrist_servo
+                and staging_state["q_stage"] is not None
+                and not staging_state["servo_done"]
+                and t_elapsed < float(args.stage_duration_s) + float(args.servo_max_s)
+            ):
+                import cv2  # noqa: PLC0415
+
+                w_rgb = (wrist_t[0].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+                w_hsv = cv2.cvtColor(w_rgb, cv2.COLOR_RGB2HSV)
+                w_mask = cv2.inRange(w_hsv, (0, 130, 90), (14, 255, 255)) | cv2.inRange(
+                    w_hsv, (168, 130, 90), (180, 255, 255)
+                )
+                cnt, _, stats, cents = cv2.connectedComponentsWithStats(w_mask)
+                best = max(
+                    (i for i in range(1, cnt) if stats[i, cv2.CC_STAT_AREA] >= 300),
+                    key=lambda i: stats[i, cv2.CC_STAT_AREA],
+                    default=None,
+                )
+                with infer_lock:
+                    if staging_state["servo_q"] is None:
+                        staging_state["servo_q"] = np.clip(q_urdf, URDF_LOWER, URDF_UPPER).copy()
+                    sq = staging_state["servo_q"].copy()
+                    staging_state["servo_steps"] += 1
+                    s_idx = staging_state["servo_steps"]
+                    if best is None:
+                        print(f"[lerobot_vla_server] Wrist servo #{s_idx}: no red block visible -> handing over to VLA", flush=True)
+                        staging_state["servo_done"] = True
+                    else:
+                        cx, cy = float(cents[best][0]), float(cents[best][1])
+                        ex = 360.0 - cx
+                        ey = 410.0 - cy
+                        if abs(ex) <= 30.0 and abs(ey) <= 30.0:
+                            print(
+                                f"[lerobot_vla_server] Wrist servo #{s_idx} CONVERGED at ({cx:.1f},{cy:.1f}) "
+                                f"area={int(stats[best, cv2.CC_STAT_AREA])} err=({ex:+.1f},{ey:+.1f})px -> handing over to {pol_type}!",
+                                flush=True,
+                            )
+                            staging_state["servo_done"] = True
+                        else:
+                            d_pan_deg = max(-5.0, min(5.0, (ex / -12.8) * 0.35))
+                            d_elb_deg = max(-5.0, min(5.0, (ey / 10.2) * 0.50))
+                            # Couple shoulder j2 (+0.85 * d_elb) with elbow j3 so radial reach stays at constant table height (dz ~ 0)
+                            d_shd_deg = 0.85 * d_elb_deg
+                            sq[0] = float(np.clip(sq[0] + math.radians(d_pan_deg), URDF_LOWER[0], URDF_UPPER[0]))
+                            sq[1] = float(np.clip(sq[1] + math.radians(d_shd_deg), URDF_LOWER[1], min(float(URDF_UPPER[1]), math.radians(122.0))))
+                            sq[2] = float(np.clip(sq[2] + math.radians(d_elb_deg), URDF_LOWER[2], URDF_UPPER[2]))
+                            staging_state["servo_q"] = sq
+                            print(
+                                f"[lerobot_vla_server] Wrist servo #{s_idx} t={t_elapsed:4.1f}s "
+                                f"blk=({cx:.0f},{cy:.0f}) area={int(stats[best, cv2.CC_STAT_AREA])} err=({ex:+.0f},{ey:+.0f})px "
+                                f"d_pan={d_pan_deg:+.1f}d d_shd={d_shd_deg:+.1f}d d_elb={d_elb_deg:+.1f}d",
+                                flush=True,
+                            )
+                            if debug_dir is not None:
+                                Image.fromarray(w_rgb).save(debug_dir / f"servo_{s_idx:02d}_wrist.jpg", quality=85)
+                            h_n = int(args.horizon) + max(0, int(args.chunk_tail_pad))
+                            pos_urdf = np.zeros((h_n, 6), dtype=np.float32)
+                            q_cur = np.clip(q_urdf, URDF_LOWER, URDF_UPPER)
+                            for k in range(h_n):
+                                u = max(0.0, min(1.0, (k * dt_s) / 0.55))
+                                s = u * u * (3.0 - 2.0 * u)
+                                pos_urdf[k] = (1.0 - s) * q_cur + s * sq
+                            grip_out = np.full(h_n, float(staging_state["g_stage"]), dtype=np.float32)
+                            resp = {
+                                "joint_names": list(JOINT_NAMES),
+                                "dt_s": dt_s,
+                                "positions": pos_urdf.astype(float).tolist(),
+                                "gripper_positions": grip_out.astype(float).tolist(),
+                                "edge_capture_monotonic_ns": str(int(req["edge_capture_monotonic_ns"])),
+                                "frame_seq": int(req["frame_seq"]),
+                                "control_epoch": int(req["control_epoch"]),
+                                "policy_id": f"hybrid_servo_{pol_type}",
+                                "done": False,
+                                "infer_ms": 1.0,
+                            }
+                            body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+
+            # Optional Phase 1.75: stationary gripper-close dwell after wrist servo so RS00 jaws clamp before VLA lifts
+            if (
+                float(args.grasp_close_s) > 0.0
+                and args.wrist_servo
+                and staging_state["servo_done"]
+                and staging_state["q_stage"] is not None
+            ):
+                with infer_lock:
+                    if staging_state["grasp_t0"] is None:
+                        staging_state["grasp_t0"] = t_elapsed
+                        staging_state["grasp_q"] = np.clip(q_urdf, URDF_LOWER, URDF_UPPER).copy()
+                        print(
+                            f"[lerobot_vla_server] Pre-grasp close dwell ({args.grasp_close_s:.1f}s) at "
+                            f"q_deg={np.round(np.degrees(staging_state['grasp_q']), 1).tolist()}",
+                            flush=True,
+                        )
+                    g_t0 = float(staging_state["grasp_t0"])
+                    g_q = staging_state["grasp_q"]
+                if t_elapsed < g_t0 + float(args.grasp_close_s):
+                    h_n = int(args.horizon) + max(0, int(args.chunk_tail_pad))
+                    pos_urdf = np.repeat(g_q[None, :], h_n, axis=0)
+                    grip_out = np.zeros(h_n, dtype=np.float32)
+                    resp = {
+                        "joint_names": list(JOINT_NAMES),
+                        "dt_s": dt_s,
+                        "positions": pos_urdf.astype(float).tolist(),
+                        "gripper_positions": grip_out.astype(float).tolist(),
+                        "edge_capture_monotonic_ns": str(int(req["edge_capture_monotonic_ns"])),
+                        "frame_seq": int(req["frame_seq"]),
+                        "control_epoch": int(req["control_epoch"]),
+                        "policy_id": f"hybrid_close_{pol_type}",
+                        "done": False,
+                        "infer_ms": 0.5,
+                    }
+                    body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
             t0 = time.monotonic()
             with infer_lock, torch.inference_mode():
                 batch = pre(_build_obs(state_t, front_t, wrist_t))
@@ -300,6 +552,9 @@ def run_server(args: argparse.Namespace) -> None:
             act_np = act[0].detach().cpu().numpy().astype(np.float32)
             horizon = min(int(args.horizon), int(act_np.shape[0]))
             act_np = act_np[:horizon]
+            tail_pad = max(0, int(args.chunk_tail_pad))
+            if tail_pad > 0 and act_np.shape[0] > 0:
+                act_np = np.concatenate([act_np, np.repeat(act_np[-1:], tail_pad, axis=0)], axis=0)
 
             if args.log_trajectory or debug_dir is not None:
                 req_counter["n"] += 1
@@ -379,6 +634,12 @@ def main() -> None:
     p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--fps", type=float, default=30.0)
     p.add_argument("--horizon", type=int, default=48)
+    p.add_argument(
+        "--chunk-tail-pad",
+        type=int,
+        default=0,
+        help="Optional number of hold-end steps appended to each chunk so low-rate replanning reaches step N-1 safely.",
+    )
     p.add_argument("--joint-convention", choices=("seeed_deg", "urdf_rad"), default="seeed_deg")
     p.add_argument("--gripper-scale", type=float, default=56.6, help="Action gripper full-open scale.")
     p.add_argument(
@@ -393,6 +654,16 @@ def main() -> None:
     p.add_argument("--extra-latency-ms", type=float, default=0.0)
     p.add_argument("--drop-after-s", type=float, default=None)
     p.add_argument("--warp-ref", default="", help="Optional calibration.json path for 4-tag ArUco front-view warp.")
+    p.add_argument("--staging-table", default="", help="Optional staging_table.json for open-first pre-grasp staging.")
+    p.add_argument("--stage-duration-s", type=float, default=4.5, help="Duration of arched pre-grasp staging phase.")
+    p.add_argument("--wrist-servo", action="store_true", help="Enable wrist-camera visual servo after pre-grasp staging.")
+    p.add_argument("--servo-max-s", type=float, default=6.0, help="Max duration of wrist-camera visual servo phase.")
+    p.add_argument(
+        "--grasp-close-s",
+        type=float,
+        default=0.0,
+        help="Optional stationary gripper-close dwell (s) after wrist servo converges before VLA handover.",
+    )
     p.add_argument("--state-action-m", default="", help="Optional 6 comma-separated slopes m for state=(action-c)/m.")
     p.add_argument("--state-action-c", default="", help="Optional 6 comma-separated offsets c for state=(action-c)/m.")
     p.add_argument("--log-trajectory", action="store_true", help="Log per-query state and predicted chunk endpoints.")

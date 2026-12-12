@@ -68,7 +68,7 @@ def main() -> None:
     from dora import Node  # noqa: PLC0415
 
     endpoint = (os.environ.get("VLA_ENDPOINT_URL") or "http://127.0.0.1:18765/predict_chunk").strip()
-    query_period_s = 1.0 / max(1.0, float(os.environ.get("VLA_QUERY_HZ") or "6.0"))
+    query_period_s = 1.0 / max(0.2, float(os.environ.get("VLA_QUERY_HZ") or "6.0"))
     http_timeout_s = float(os.environ.get("VLA_HTTP_TIMEOUT_S") or "1.5")
     img_w = int(os.environ.get("VLA_IMAGE_WIDTH") or "320")
     img_h = int(os.environ.get("VLA_IMAGE_HEIGHT") or "240")

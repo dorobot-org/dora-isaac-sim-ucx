@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+nodes:
+  - id: vr_teleop
+    path: vr_teleop_node
+    args: --source mock
+    inputs:
+      tick: dora/timer/millis/20
+    outputs:
+      - action_joint
+      - xr_pose_keypoints
+      - xr_gesture
+      - tracking_status
+
+  - id: isaac_g1
+    path: python
+    args: -m dora_isaac_sim_ucx.g1_23_dex1_bridge --backend ucx
+    inputs:
+      tick: dora/timer/millis/20
+      action_joint: vr_teleop/action_joint
+      xr_gesture: vr_teleop/xr_gesture
+    outputs:
+      - joint_state
+      - imu_state
+      - image_head_rgb
+      - image_left_wrist_rgb
+      - image_right_wrist_rgb
+
+  - id: record
+    path: python
+    args: -m dorobot.pipeline.record_node
+    env:
+      DEVICE_ID: g1-shelf-sim
+    inputs:
+      joint_state: isaac_g1/joint_state
+      imu_state: isaac_g1/imu_state
+      image_head_rgb: isaac_g1/image_head_rgb
+      image_left_wrist_rgb: isaac_g1/image_left_wrist_rgb
+      image_right_wrist_rgb: isaac_g1/image_right_wrist_rgb
+      action_joint: vr_teleop/action_joint
+      xr_pose_keypoints: vr_teleop/xr_pose_keypoints
+      xr_gesture: vr_teleop/xr_gesture
+      tracking_status: vr_teleop/tracking_status

@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILDER = ROOT / "tools" / "build_g1_23_dex1_usd.py"
+LAUNCHER = ROOT / "tools" / "run_g1_shelf_sim.sh"
+FLOW = ROOT / "examples" / "dataflow-g1-23-dex1-isaac-record.yml"
+CAMERAS = ["head_rgb", "left_wrist_rgb", "right_wrist_rgb"]
+
+
+def test_dry_run_specs_the_articulation_and_shelf_without_isaac(tmp_path):
+    assert BUILDER.is_file()
+    out = tmp_path / "shelf.usda"
+    result = subprocess.run(
+        [sys.executable, str(BUILDER), "--dry-run", "--out", str(out)],
+        check=True, capture_output=True, text=True,
+    )
+    spec = json.loads(result.stdout)
+    assert not out.exists()
+    assert spec["fixed_base"] is True
+    assert spec["robot_source"] == "procedural"
+    assert spec["dora_joint_count"] == 25
+    assert spec["timestamp_clock"] == "utc"
+    assert len(spec["ucx_joint_names"]) == 27
+    assert list(spec["cameras"]) == CAMERAS
+    # The procedural wrist shell extends 37.5 mm ahead of the link origin.
+    for name in CAMERAS[1:]:
+        assert spec["cameras"][name]["xyz_m"][0] > 0.0375
+    assert spec["imu"]["layout"] == ["quat[4]", "gyro[3]", "accel[3]"]
+    shelf = spec["shelf"]
+    assert len(shelf["deck_top_z_m"]) >= 2
+    assert 0.3 < shelf["center_x_m"] < 0.85
+    for bottle in spec["bottles"]:
+        x, y, z = bottle["center_m"]
+        assert bottle["mass_kg"] > 0 and bottle["dynamic"]
+        assert abs(x - shelf["center_x_m"]) < shelf["depth_m"] / 2
+        assert abs(y) < shelf["width_m"] / 2
+        assert z - bottle["height_m"] / 2 == pytest.approx(shelf["deck_top_z_m"][0])
+    assert len(spec["bottles"]) >= 2
+    assert spec["handover"]["center_m"][0] < shelf["center_x_m"]
+
+
+def test_dry_run_rejects_missing_explicit_urdf(tmp_path):
+    assert BUILDER.is_file()
+    result = subprocess.run(
+        [sys.executable, str(BUILDER), "--dry-run", "--urdf", str(tmp_path / "missing.urdf")],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "URDF file" in result.stderr
+
+
+def test_dora_recording_flow_wires_frozen_ports():
+    assert FLOW.is_file()
+    nodes = {node["id"]: node for node in yaml.safe_load(FLOW.read_text())["nodes"]}
+    bridge = nodes["isaac_g1"]
+    xr = nodes["vr_teleop"]
+    recorder = nodes["record"]
+    assert set(bridge["outputs"]) == {"joint_state", "imu_state", *(f"image_{name}" for name in CAMERAS)}
+    assert bridge["inputs"]["action_joint"] == "vr_teleop/action_joint"
+    assert bridge["inputs"]["xr_gesture"] == "vr_teleop/xr_gesture"
+    assert "--source mock" in xr["args"]
+    for name in bridge["outputs"]:
+        assert recorder["inputs"][name] == f"isaac_g1/{name}"
+    for name in ("action_joint", "xr_pose_keypoints", "xr_gesture", "tracking_status"):
+        assert name in xr["outputs"]
+        assert recorder["inputs"][name] == f"vr_teleop/{name}"
+
+
+def test_launcher_is_executable_and_supports_dry_run():
+    assert LAUNCHER.is_file() and os.access(LAUNCHER, os.X_OK)
+    subprocess.run(["bash", "-n", str(LAUNCHER)], check=True)
+    result = subprocess.run([str(LAUNCHER), "--dry-run"], check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout)["dora_joint_count"] == 25
+    help_result = subprocess.run([str(LAUNCHER), "--help"], check=True, capture_output=True, text=True)
+    assert "--gui" in help_result.stdout
+
+
+@pytest.mark.skipif(
+    os.environ.get("G1_RUN_LIVE_SMOKE") != "1",
+    reason="set G1_RUN_LIVE_SMOKE=1 to exercise the local RTX Isaac Sim runtime",
+)
+def test_live_isaac_build_and_stream(pytestconfig):
+    from dora_isaac_sim_ucx.g1_23_dex1_bridge import CAMERA_TAGS, G1IsaacBridge
+    from dora_isaac_sim_ucx.transport import UcxTransport
+
+    # Keep generated files under the checkout so the launcher can mount them in Docker.
+    cache = pytestconfig.cache.mkdir("g1-live")
+    with tempfile.TemporaryDirectory(dir=cache, prefix="g1-live-") as directory:
+        output = Path(directory) / "shelf.usda"
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        log = Path(directory) / "isaac.log"
+        transport = UcxTransport(
+            port=port, num_joints=27, drain_camera=False, drain_imu=True,
+            extra_camera_tags=tuple(CAMERA_TAGS.values()), connect_timeout_s=15, settle_s=0,
+        )
+        with log.open("w", encoding="utf-8") as stream:
+            runtime = subprocess.Popen(
+                [str(LAUNCHER), "--build-and-play", "--out", str(output), "--port", str(port)],
+                stdout=stream, stderr=subprocess.STDOUT,
+            )
+        try:
+            deadline = time.monotonic() + 150
+            while "G1 shelf ready" not in log.read_text(errors="replace"):
+                assert runtime.poll() is None, log.read_text(errors="replace")[-6000:]
+                assert time.monotonic() < deadline, log.read_text(errors="replace")[-6000:]
+                time.sleep(0.25)
+            assert output.is_file()
+            spec = json.loads(output.with_suffix(".meta.json").read_text())
+            assert spec["ucx_action_graph"]
+            assert set(spec["physx_dof_names"]) == set(spec["ucx_joint_names"])
+
+            transport.start()
+            bridge = G1IsaacBridge(
+                transport, physx_dof_names=spec["physx_dof_names"], producer_wall_time=True,
+            )
+            first = bridge.tick()["joint_state"].value
+            target = first.copy()
+            target[13] -= 0.25
+            target[23] = 0.75
+            streams = {}
+            # Give the first RTX render time to compile shaders on a cold cache.
+            deadline = time.monotonic() + 480
+            while time.monotonic() < deadline:
+                bridge.action_joint(target, {
+                    "source_id": "live-smoke", "tracking_state": "OK", "calibration_id": "test",
+                    "capture_monotonic_ns": time.monotonic_ns(), "capture_utc_ns": time.time_ns(),
+                })
+                streams.update(bridge.tick())
+                state = streams.get("joint_state")
+                if (set(streams) == {"joint_state", "imu_state", *CAMERAS} and state is not None
+                        and state.value[13] < first[13] - 0.07 and state.value[23] > first[23] + 0.1
+                        and all(np.ptp(streams[name].value) > 0 for name in CAMERAS)):
+                    break
+                time.sleep(0.02)
+            assert set(streams) == {"joint_state", "imu_state", *CAMERAS}, log.read_text(errors="replace")[-6000:]
+            last = streams["joint_state"].value
+            assert last[13] < first[13] - 0.07
+            assert last[23] > first[23] + 0.1
+            np.testing.assert_allclose(last[:12], first[:12], atol=0.015)
+            imu = streams["imu_state"].value
+            assert imu.shape == (10,) and np.isfinite(imu).all()
+            for stream in streams.values():
+                assert 0 <= time.time_ns() - stream.metadata["capture_utc_ns"] < 5_000_000_000
+            for name in CAMERAS:
+                assert streams[name].value.size == 640 * 480 * 3
+                assert np.ptp(streams[name].value) > 0
+        finally:
+            transport.close()
+            try:
+                runtime.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                runtime.terminate()
+                runtime.wait(timeout=15)

@@ -126,6 +126,7 @@ class UcxTransport:
         drain_wrist_camera: bool = False,
         drain_odometry: bool = False,
         drain_imu: bool = False,
+        extra_camera_tags: Sequence[int] = (),
         connect_timeout_s: float = 30.0,
         connect_retry_s: float = 0.5,
         settle_s: float = 0.5,
@@ -142,6 +143,11 @@ class UcxTransport:
         self.drain_wrist_camera = bool(drain_wrist_camera or enable_wrist_camera)
         self.drain_odometry = bool(drain_odometry)
         self.drain_imu = bool(drain_imu)
+        self._camera_tags = dict.fromkeys(extra_camera_tags, True)
+        if self.drain_camera:
+            self._camera_tags[TAG_IMAGE] = self.enable_camera
+        if self.drain_wrist_camera:
+            self._camera_tags[TAG_IMAGE_WRIST] = self.enable_wrist_camera
         self.connect_timeout_s = float(connect_timeout_s)
         self.connect_retry_s = float(connect_retry_s)
         self.settle_s = max(0.0, float(settle_s))
@@ -154,8 +160,7 @@ class UcxTransport:
         self._stop_evt = threading.Event()
         self._latest_sample: Optional[JointSample] = None
         self._latest_sim_time_ns: int = 0
-        self._latest_camera: Optional[CameraFrame] = None
-        self._latest_wrist_camera: Optional[CameraFrame] = None
+        self._latest_cameras: Dict[int, CameraFrame] = {}
         self._latest_odometry: Optional[OdometrySample] = None
         self._latest_imu: Optional[ImuSample] = None
         self._cmd_pos: Optional[np.ndarray] = None
@@ -180,7 +185,7 @@ class UcxTransport:
     def start(self) -> None:
         # Must be set before loading libucp / creating UCXContext.
         os.environ.setdefault("UCX_CM_USE_ALL_DEVICES", "n")
-        need_cuda_copy = self.drain_camera or self.drain_wrist_camera
+        need_cuda_copy = bool(self._camera_tags)
         os.environ.setdefault("UCX_TLS", "tcp,cuda_copy,self" if need_cuda_copy else "tcp,self")
         os.environ.setdefault("UCX_NET_DEVICES", "all")
 
@@ -268,25 +273,17 @@ class UcxTransport:
         time_buf = np.empty(4096, dtype=np.uint8)
         odom_buf = np.empty(16384, dtype=np.uint8) if self.drain_odometry else None
         imu_buf = np.empty(8192, dtype=np.uint8) if self.drain_imu else None
-        img_meta_buf = np.empty(65536, dtype=np.uint8)
-        img_gpu_buf = rmm.DeviceBuffer(size=640 * 480 * 4) if self.drain_camera else None
-        wimg_meta_buf = np.empty(65536, dtype=np.uint8) if self.drain_wrist_camera else None
-        wimg_gpu_buf = rmm.DeviceBuffer(size=640 * 480 * 4) if self.drain_wrist_camera else None
-
         js_req = ep.tag_recv(Array(js_buf), lib.UCXXTag(TAG_JOINT_STATE))
         time_req = ep.tag_recv(Array(time_buf), lib.UCXXTag(TAG_TIME))
         odom_req = ep.tag_recv(Array(odom_buf), lib.UCXXTag(TAG_ODOMETRY)) if odom_buf is not None else None
         imu_req = ep.tag_recv(Array(imu_buf), lib.UCXXTag(TAG_IMU)) if imu_buf is not None else None
-        img_meta_req = ep.tag_recv(Array(img_meta_buf), lib.UCXXTag(TAG_IMAGE)) if self.drain_camera else None
-        img_tensor_req = None
-        pending_img_meta = None
-        wimg_meta_req = (
-            ep.tag_recv(Array(wimg_meta_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
-            if (self.drain_wrist_camera and wimg_meta_buf is not None)
-            else None
-        )
-        wimg_tensor_req = None
-        pending_wimg_meta = None
+
+        image_buffers = {tag: np.empty(65536, dtype=np.uint8) for tag in self._camera_tags}
+        image_requests = {
+            tag: ep.tag_recv(Array(buf), lib.UCXXTag(tag)) for tag, buf in image_buffers.items()
+        }
+        image_tensors = {}
+        tensor_buffers = {}
         inflight_sends = []
 
         try:
@@ -384,65 +381,37 @@ class UcxTransport:
                         pass
                     imu_req = ep.tag_recv(Array(imu_buf), lib.UCXXTag(TAG_IMU))
 
-                if self.drain_camera and img_meta_req is not None:
-                    if img_tensor_req is None and img_meta_req.completed:
-                        img_meta_req.check_error()
+                for tag, request in image_requests.items():
+                    if not request.completed:
+                        continue
+                    request.check_error()
+                    pending = image_tensors.pop(tag, None)
+                    if pending is None:
                         try:
-                            pending_img_meta = decode_image_meta(img_meta_buf.tobytes())
-                            nbytes = pending_img_meta.expected_bytes
-                            if img_gpu_buf is None or nbytes > img_gpu_buf.size:
-                                img_gpu_buf = rmm.DeviceBuffer(size=max(nbytes, 1))
-                            img_tensor_req = ep.tag_recv(Array(img_gpu_buf), lib.UCXXTag(TAG_IMAGE))
+                            meta = decode_image_meta(image_buffers[tag].tobytes())
                         except WireDecodeError:
-                            img_meta_req = ep.tag_recv(Array(img_meta_buf), lib.UCXXTag(TAG_IMAGE))
-                    elif img_tensor_req is not None and img_tensor_req.completed:
-                        img_tensor_req.check_error()
-                        if self.enable_camera and pending_img_meta is not None and img_gpu_buf is not None:
-                            read_ns = self._mono_ns()
-                            host_raw = bytes(img_gpu_buf.copy_to_host()[: pending_img_meta.expected_bytes])
-                            frame = CameraFrame(
-                                width=pending_img_meta.width,
-                                height=pending_img_meta.height,
-                                encoding=pending_img_meta.encoding,
-                                sim_time_ns=pending_img_meta.timestamp_ns,
-                                read_mono_ns=read_ns,
-                                data=host_raw,
-                            )
-                            with self._lock:
-                                self._latest_camera = frame
-                        img_tensor_req = None
-                        pending_img_meta = None
-                        img_meta_req = ep.tag_recv(Array(img_meta_buf), lib.UCXXTag(TAG_IMAGE))
-
-                if self.drain_wrist_camera and wimg_meta_req is not None and wimg_meta_buf is not None:
-                    if wimg_tensor_req is None and wimg_meta_req.completed:
-                        wimg_meta_req.check_error()
-                        try:
-                            pending_wimg_meta = decode_image_meta(wimg_meta_buf.tobytes())
-                            nbytes = pending_wimg_meta.expected_bytes
-                            if wimg_gpu_buf is None or nbytes > wimg_gpu_buf.size:
-                                wimg_gpu_buf = rmm.DeviceBuffer(size=max(nbytes, 1))
-                            wimg_tensor_req = ep.tag_recv(Array(wimg_gpu_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
-                        except WireDecodeError:
-                            wimg_meta_req = ep.tag_recv(Array(wimg_meta_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
-                    elif wimg_tensor_req is not None and wimg_tensor_req.completed:
-                        wimg_tensor_req.check_error()
-                        if self.enable_wrist_camera and pending_wimg_meta is not None and wimg_gpu_buf is not None:
-                            read_ns = self._mono_ns()
-                            host_raw = bytes(wimg_gpu_buf.copy_to_host()[: pending_wimg_meta.expected_bytes])
-                            frame = CameraFrame(
-                                width=pending_wimg_meta.width,
-                                height=pending_wimg_meta.height,
-                                encoding=pending_wimg_meta.encoding,
-                                sim_time_ns=pending_wimg_meta.timestamp_ns,
-                                read_mono_ns=read_ns,
-                                data=host_raw,
-                            )
-                            with self._lock:
-                                self._latest_wrist_camera = frame
-                        wimg_tensor_req = None
-                        pending_wimg_meta = None
-                        wimg_meta_req = ep.tag_recv(Array(wimg_meta_buf), lib.UCXXTag(TAG_IMAGE_WRIST))
+                            image_requests[tag] = ep.tag_recv(Array(image_buffers[tag]), lib.UCXXTag(tag))
+                            continue
+                        tensor = tensor_buffers.get(tag)
+                        if tensor is None or tensor.size < meta.expected_bytes:
+                            tensor = rmm.DeviceBuffer(size=max(meta.expected_bytes, 1))
+                            tensor_buffers[tag] = tensor
+                        image_tensors[tag] = meta
+                        image_requests[tag] = ep.tag_recv(Array(tensor), lib.UCXXTag(tag))
+                        continue
+                    if self._camera_tags[tag]:
+                        tensor = tensor_buffers[tag]
+                        frame = CameraFrame(
+                            width=pending.width,
+                            height=pending.height,
+                            encoding=pending.encoding,
+                            sim_time_ns=pending.timestamp_ns,
+                            read_mono_ns=self._mono_ns(),
+                            data=tensor.copy_to_host()[:pending.expected_bytes].tobytes(),
+                        )
+                        with self._lock:
+                            self._latest_cameras[tag] = frame
+                    image_requests[tag] = ep.tag_recv(Array(image_buffers[tag]), lib.UCXXTag(tag))
 
                 time.sleep(0.0005)
         except Exception as exc:  # noqa: BLE001
@@ -466,17 +435,15 @@ class UcxTransport:
         with self._lock:
             return self._latest_sample
 
-    def pop_camera_frame(self) -> Optional[CameraFrame]:
+    def pop_tagged_camera_frame(self, tag: int) -> Optional[CameraFrame]:
         with self._lock:
-            frame = self._latest_camera
-            self._latest_camera = None
-            return frame
+            return self._latest_cameras.pop(tag, None)
+
+    def pop_camera_frame(self) -> Optional[CameraFrame]:
+        return self.pop_tagged_camera_frame(TAG_IMAGE)
 
     def pop_wrist_camera_frame(self) -> Optional[CameraFrame]:
-        with self._lock:
-            frame = self._latest_wrist_camera
-            self._latest_wrist_camera = None
-            return frame
+        return self.pop_tagged_camera_frame(TAG_IMAGE_WRIST)
 
     def latest_odometry(self) -> Optional[OdometrySample]:
         with self._lock:

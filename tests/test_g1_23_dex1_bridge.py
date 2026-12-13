@@ -129,15 +129,19 @@ def test_fake_frozen_sensor_payloads_and_capture_metadata(bridge_module):
         assert (frame.metadata["width"], frame.metadata["height"]) == (640, 480)
 
 
-def test_live_maps_named_ucx_state_and_three_images(bridge_module):
+@pytest.mark.parametrize("producer_wall_time", [False, True])
+def test_live_maps_named_ucx_state_and_three_images(bridge_module, producer_wall_time):
     clock = Clock()
+    offset = 1_700_000_000_000_000_000
+    captured = clock() - 120_000_000
+    wire_timestamp = offset + captured if producer_wall_time else 10
     names = tuple(reversed(MAP["ucx_joint_names"]))
     # In canonical order the two finger pairs are half closed and fully open.
     joints = np.array([0.0] * 23 + [0.02, 0.02, 0.0375, 0.0375])[::-1]
 
     class Backend:
         def latest_sample(self):
-            return JointSample(joints, np.zeros(27), np.zeros(27), 10, clock(), names)
+            return JointSample(joints, np.zeros(27), np.zeros(27), wire_timestamp, clock(), names)
 
         def set_command(self, value):
             self.command = value
@@ -149,18 +153,25 @@ def test_live_maps_named_ucx_state_and_three_images(bridge_module):
             return None
 
         def latest_imu(self):
-            return ImuSample((0, 0, 0, 1), np.ones(3), np.arange(3), 0, 10, clock())
+            return ImuSample((0, 0, 0, 1), np.ones(3), np.arange(3), 0, wire_timestamp, clock())
 
         def pop_tagged_camera_frame(self, tag):
-            return CameraFrame(1, 1, "rgba8", 10, clock(), b"\x01\x02\x03\xff")
+            return CameraFrame(1, 1, "rgba8", wire_timestamp, clock(), b"\x01\x02\x03\xff")
 
     backend = Backend()
-    sim = bridge_module.G1IsaacBridge(backend, mono_ns=clock)
+    sim = bridge_module.G1IsaacBridge(
+        backend, mono_ns=clock, utc_ns=lambda: clock() + offset,
+        producer_wall_time=producer_wall_time,
+    )
     first = sim.tick()
     np.testing.assert_allclose(first["joint_state"].value[23:], [0.5, 0])
     np.testing.assert_array_equal(first["imu_state"].value, [0, 0, 0, 1, 1, 1, 1, 0, 1, 2])
     for name in MAP["cameras"]:
         np.testing.assert_array_equal(first[name].value, [1, 2, 3])
+    for stream in first.values():
+        expected_ns = captured if producer_wall_time else clock()
+        assert stream.metadata["capture_monotonic_ns"] == expected_ns
+        assert stream.metadata["capture_utc_ns"] == expected_ns + offset
     np.testing.assert_allclose(backend.command, joints)
     target = np.ones(25, dtype=np.float32)
     clock.advance()
@@ -176,3 +187,45 @@ def test_action_received_before_first_tick_still_expires(bridge_module):
     before_expiry = sample(sim, clock, np.ones(25, dtype=np.float32))
     clock.advance(101)
     np.testing.assert_array_equal(sample(sim, clock), before_expiry)
+
+
+@pytest.mark.parametrize("fence", ["tracking_loss", "watchdog"])
+def test_tracking_freeze_preserves_blocked_gripper_preload(bridge_module, fence):
+    clock = Clock()
+    sim = bridge_module.G1FakeSim(
+        mono_ns=clock, contact_closure={"left_dex1_gripper": 0.4},
+    )
+    target = np.ones(25, dtype=np.float32)
+    for _ in range(8):
+        blocked = sample(sim, clock, target)
+    if fence == "tracking_loss":
+        sample(sim, clock, target, "LOST")
+    else:
+        clock.advance(101)
+        sample(sim, clock)
+    sim.contact_closure.clear()
+    held = sample(sim, clock)
+    assert held[23] > blocked[23]
+    np.testing.assert_array_equal(held[:23], blocked[:23])
+
+
+def test_frozen_xr_stop_gesture_latches_brake(bridge_module):
+    clock = Clock()
+    sim = bridge_module.G1FakeSim(mono_ns=clock)
+    target = np.ones(25, dtype=np.float32)
+    initial = sample(sim, clock, target)
+    assert not sim.xr_gesture(b'{"gesture":"PINCH","target_type":"gripper"}')
+    assert not sim.xr_gesture(b"invalid")
+    assert sim.xr_gesture(b'{"gesture":"BOTH_PALMS_STOP","target_type":"stop"}')
+    clock.advance()
+    assert not sim.action_joint(target, clock.action_meta())
+    np.testing.assert_array_equal(sim.tick()["joint_state"].value, initial)
+
+
+def test_live_uses_measured_physx_order_when_ucx_omits_names(bridge_module):
+    clock = Clock()
+    backend = type("Backend", (), {"set_command": lambda self, value: None})()
+    order = tuple(reversed(MAP["ucx_joint_names"]))
+    sim = bridge_module.G1IsaacBridge(backend, physx_dof_names=order, mono_ns=clock)
+    unnamed = JointSample(np.arange(27), np.zeros(27), np.zeros(27), 10, clock(), ())
+    np.testing.assert_array_equal(sim._ordered_position(unnamed), np.arange(27)[::-1])

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from dora_isaac_sim_ucx.transport import CameraFrame, ImuSample, JointSample, Uc
 from dora_isaac_sim_ucx.wire_codec import fnv1a_32
 
 DEFAULT_JOINT_MAP = Path(__file__).resolve().parents[2] / "scenes" / "g1_23_dex1_joint_map.yaml"
+DEFAULT_SCENE_METADATA = DEFAULT_JOINT_MAP.parent / "generated" / "g1_shelf.meta.json"
 LEG_COUNT = 12
 BODY_COUNT = 23
 JOINT_NAMES_25 = (
@@ -69,15 +71,17 @@ class G1IsaacBridge:
     """Translate between the frozen Dora vector and 27 driven PhysX DOFs."""
 
     def __init__(
-        self, transport, *, joint_map=None, source_id="g1_23_dex1_isaac",
-        mono_ns=time.monotonic_ns, utc_ns=time.time_ns,
+        self, transport, *, joint_map=None, physx_dof_names=None, source_id="g1_23_dex1_isaac",
+        producer_wall_time=False, mono_ns=time.monotonic_ns, utc_ns=time.time_ns,
     ):
         self.config = load_joint_map() if joint_map is None else joint_map
         self.transport = transport
         self.source_id = source_id
         self._clock = mono_ns
         self._utc_offset = utc_ns() - mono_ns()
+        self._producer_wall_time = producer_wall_time
         self._wire_names = tuple(self.config["ucx_joint_names"])
+        self._physx_dof_names = tuple(physx_dof_names) if physx_dof_names is not None else self._wire_names
         self._bounds = np.asarray([*self.config["limits_rad"], [0, 1], [0, 1]])
         grippers = [self.config["grippers"][name] for name in JOINT_NAMES_25[BODY_COUNT:]]
         self._open = np.array([g["open_m"] for g in grippers])
@@ -93,7 +97,7 @@ class G1IsaacBridge:
         self._seen: dict[str, int] = {}
 
     def _ordered_position(self, sample: JointSample) -> np.ndarray:
-        names = sample.names or self._wire_names
+        names = sample.names or self._physx_dof_names
         if (sample.position.shape != (len(self._wire_names),)
                 or not np.isfinite(sample.position).all()):
             raise ValueError("Invalid G1 UCX joint sample")
@@ -115,26 +119,46 @@ class G1IsaacBridge:
     def _send(self, wire: np.ndarray) -> None:
         self.transport.set_command(wire[self._send_order])
 
-    def _hold_position(self, sample: JointSample) -> None:
+    def _hold_position(self, sample: JointSample, *, preserve_preload=False) -> None:
         wire = self._ordered_position(sample)
         if self._stance is None:
             self._stance = wire[:LEG_COUNT].copy()
         wire[:LEG_COUNT] = self._stance
+        if preserve_preload and self._command is not None and sample.velocity.shape == wire.shape:
+            jaw_speed = sample.velocity[self._receive_order][BODY_COUNT:]
+            jaw_target = np.repeat(self._open - self._stroke * self._command[BODY_COUNT:], 2)
+            jaws = wire[BODY_COUNT:]
+            # A stationary jaw that has stopped short of its target still needs
+            # a closing drive error to maintain contact with the object.
+            blocked = (np.abs(jaw_speed) < 0.001) & (jaws - jaw_target > 0.0005)
+            jaws[blocked] = jaw_target[blocked]
         self._command = self._decode_position(wire)
         self._send(wire)
 
-    def _hold(self) -> None:
+    def _hold(self, *, preserve_preload=True) -> None:
         self._target = None
         self._last_action_ns = None
         sample = self.transport.latest_sample()
         if sample is not None:
-            self._hold_position(sample)
+            self._hold_position(sample, preserve_preload=preserve_preload)
 
     def estop(self) -> None:
         """Latch a position brake until the bridge is restarted."""
         if not self._estopped:
             self._estopped = True
-            self._hold()
+            self._hold(preserve_preload=False)
+
+    def xr_gesture(self, value) -> bool:
+        """Latch the brake on the frozen XR stop gesture."""
+        try:
+            gesture = json.loads(value)
+        except (TypeError, ValueError):
+            return False
+        if (isinstance(gesture, dict) and gesture.get("gesture") == "BOTH_PALMS_STOP"
+                and gesture.get("target_type") == "stop"):
+            self.estop()
+            return True
+        return False
 
     def action_joint(self, value, metadata) -> bool:
         """Accept a fresh OK tracking frame. Freeze on invalid or lost tracking."""
@@ -181,10 +205,11 @@ class G1IsaacBridge:
         # The drive retains its commanded closure even when contact blocks the fingers.
         self._send(np.concatenate((self._command[:BODY_COUNT], fingers)))
 
-    def _publish(self, outputs, port, value, capture_ns, sample_ns, **extra) -> None:
+    def _publish(self, outputs, port, value, read_ns, sample_ns, **extra) -> None:
         if sample_ns <= self._seen.get(port, -1):
             return
         self._seen[port] = sample_ns
+        capture_ns = sample_ns - self._utc_offset if self._producer_wall_time else read_ns
         outputs[port] = StreamSample(value, {
             "source_id": self.source_id,
             "capture_monotonic_ns": capture_ns,
@@ -309,6 +334,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("fake", "ucx"), default="fake")
     parser.add_argument("--joint-map", default=os.environ.get("G1_JOINT_MAP", DEFAULT_JOINT_MAP))
+    parser.add_argument(
+        "--scene-metadata", type=Path,
+        default=os.environ.get("G1_SCENE_METADATA", DEFAULT_SCENE_METADATA),
+        help="Scene builder's .meta.json sidecar for the live PhysX joint order",
+    )
     parser.add_argument("--host", default=os.environ.get("ISAAC_UCX_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=os.environ.get("ISAAC_UCX_PORT", 50008))
     args = parser.parse_args(argv)
@@ -317,17 +347,22 @@ def main(argv=None):
     from dora import Node
 
     config = load_joint_map(args.joint_map)
-    node = Node()
     live = args.backend == "ucx"
     if live:
+        with args.scene_metadata.open(encoding="utf-8") as stream:
+            scene = json.load(stream)
         transport = UcxTransport(
             args.host, args.port, num_joints=len(config["ucx_joint_names"]),
             drain_camera=False, drain_imu=True, extra_camera_tags=tuple(CAMERA_TAGS.values()),
             settle_s=0,
         )
-        bridge = G1IsaacBridge(transport, joint_map=config)
+        bridge = G1IsaacBridge(
+            transport, joint_map=config, physx_dof_names=scene["physx_dof_names"],
+            producer_wall_time=scene.get("timestamp_clock") == "utc",
+        )
     else:
         bridge = G1FakeSim(joint_map=config)
+    node = Node()
     try:
         if live:
             transport.start()
@@ -339,6 +374,12 @@ def main(argv=None):
             port = event["id"]
             if port == "estop":
                 bridge.estop()
+            elif port == "xr_gesture":
+                value = event["value"]
+                if pa.types.is_uint8(value.type):
+                    bridge.xr_gesture(value.to_numpy(zero_copy_only=False).tobytes())
+                elif len(value) == 1:
+                    bridge.xr_gesture(value[0].as_py())
             elif port == "action_joint":
                 bridge.action_joint(event["value"], event["metadata"])
             elif port == "tick":

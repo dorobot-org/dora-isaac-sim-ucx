@@ -106,14 +106,14 @@ cameras:
     model: D435i
     parent_link: torso_link
     xyz_m: [0.095, 0.0, 0.465]
-    rpy_deg: [90.0, -18.0, -90.0]
+    rpy_deg: [72.0, 0.0, -90.0]
     width: 640
     height: 480
     fps: 30
   left_wrist_rgb:
     model: D405
     parent_link: left_wrist_roll_link
-    xyz_m: [0.0, 0.025, -0.035]
+    xyz_m: [0.055, 0.025, -0.035]
     rpy_deg: [0.0, 0.0, -90.0]
     width: 640
     height: 480
@@ -121,7 +121,7 @@ cameras:
   right_wrist_rgb:
     model: D405
     parent_link: right_wrist_roll_link
-    xyz_m: [0.0, -0.025, -0.035]
+    xyz_m: [0.055, -0.025, -0.035]
     rpy_deg: [0.0, 0.0, -90.0]
     width: 640
     height: 480

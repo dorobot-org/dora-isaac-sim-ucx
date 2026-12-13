@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+# Frozen Dora action/state order. Angles are radians, grippers are normalized.
+joint_names:
+  - left_hip_pitch
+  - left_hip_roll
+  - left_hip_yaw
+  - left_knee
+  - left_ankle_pitch
+  - left_ankle_roll
+  - right_hip_pitch
+  - right_hip_roll
+  - right_hip_yaw
+  - right_knee
+  - right_ankle_pitch
+  - right_ankle_roll
+  - waist_yaw
+  - left_shoulder_pitch
+  - left_shoulder_roll
+  - left_shoulder_yaw
+  - left_elbow
+  - left_wrist_roll
+  - right_shoulder_pitch
+  - right_shoulder_roll
+  - right_shoulder_yaw
+  - right_elbow
+  - right_wrist_roll
+  - left_dex1_gripper
+  - right_dex1_gripper
+
+# PhysX DOFs. Fingers travel along opposing local axes with equal targets.
+ucx_joint_names:
+  - left_hip_pitch_joint
+  - left_hip_roll_joint
+  - left_hip_yaw_joint
+  - left_knee_joint
+  - left_ankle_pitch_joint
+  - left_ankle_roll_joint
+  - right_hip_pitch_joint
+  - right_hip_roll_joint
+  - right_hip_yaw_joint
+  - right_knee_joint
+  - right_ankle_pitch_joint
+  - right_ankle_roll_joint
+  - waist_yaw_joint
+  - left_shoulder_pitch_joint
+  - left_shoulder_roll_joint
+  - left_shoulder_yaw_joint
+  - left_elbow_joint
+  - left_wrist_roll_joint
+  - right_shoulder_pitch_joint
+  - right_shoulder_roll_joint
+  - right_shoulder_yaw_joint
+  - right_elbow_joint
+  - right_wrist_roll_joint
+  - left_dex1_inner_joint
+  - left_dex1_outer_joint
+  - right_dex1_inner_joint
+  - right_dex1_outer_joint
+
+# Simulation limits in frozen order for the 23 revolute DOFs.
+limits_rad:
+  - [-2.53, 2.87]   # left hip pitch
+  - [-0.52, 2.97]
+  - [-2.76, 2.76]
+  - [-0.09, 2.88]
+  - [-0.87, 0.52]
+  - [-0.26, 0.26]
+  - [-2.53, 2.87]   # right hip pitch
+  - [-2.97, 0.52]
+  - [-2.76, 2.76]
+  - [-0.09, 2.88]
+  - [-0.87, 0.52]
+  - [-0.26, 0.26]
+  - [-2.62, 2.62]   # waist yaw
+  - [-3.09, 2.67]   # left shoulder pitch
+  - [-1.59, 2.25]
+  - [-2.62, 2.62]
+  - [-1.04, 2.09]
+  - [-1.97, 1.97]
+  - [-3.09, 2.67]   # right shoulder pitch
+  - [-2.25, 1.59]
+  - [-2.62, 2.62]
+  - [-1.04, 2.09]
+  - [-1.97, 1.97]
+
+grippers:
+  left_dex1_gripper:
+    joint: left_dex1_inner_joint
+    mimic_joints: [left_dex1_outer_joint]
+    open_m: 0.0375
+    closed_m: 0.0025
+    open_normalized: 0.0
+    closed_normalized: 1.0
+  right_dex1_gripper:
+    joint: right_dex1_inner_joint
+    mimic_joints: [right_dex1_outer_joint]
+    open_m: 0.0375
+    closed_m: 0.0025
+    open_normalized: 0.0
+    closed_normalized: 1.0
+
+# Local transforms use XYZ translation (m) and fixed-axis roll, pitch, yaw
+# (degrees). A USD camera looks down its local -Z with +Y up.
+cameras:
+  head_rgb:
+    model: D435i
+    parent_link: torso_link
+    xyz_m: [0.095, 0.0, 0.465]
+    rpy_deg: [90.0, -18.0, -90.0]
+    width: 640
+    height: 480
+    fps: 30
+  left_wrist_rgb:
+    model: D405
+    parent_link: left_wrist_roll_link
+    xyz_m: [0.0, 0.025, -0.035]
+    rpy_deg: [0.0, 0.0, -90.0]
+    width: 640
+    height: 480
+    fps: 30
+  right_wrist_rgb:
+    model: D405
+    parent_link: right_wrist_roll_link
+    xyz_m: [0.0, -0.025, -0.035]
+    rpy_deg: [0.0, 0.0, -90.0]
+    width: 640
+    height: 480
+    fps: 30
+imu:
+  name: imu_state
+  parent_link: torso_link
+  xyz_m: [0.095, 0.0, 0.465]
+  rpy_deg: [0.0, 0.0, 0.0]
+  layout: ["quat[4]", "gyro[3]", "accel[3]"]

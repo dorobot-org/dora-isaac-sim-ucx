@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# Simulation-only profile. Motion and state are exposed through Dora streams.
+robot_id: g1-23-dex1-isaac-sim
+definition_version: "2"
+simulation: true
+versions:
+  schema: robot-exec/2
+  core: 0.2.0
+  package: g1-23-dex1-isaac-sim/1
+interlocks:
+  arm_requires_still_base: true
+  base_requires_stowed_arm: false
+joint_map: ../../scenes/g1_23_dex1_joint_map.yaml
+components:
+  - resource: upper_body
+    kind: arm
+    provider: dora
+    frames:
+      base: pelvis
+    endpoint:
+      host: 127.0.0.1
+      port: 50008
+  - resource: left_gripper
+    kind: gripper
+    provider: dora
+  - resource: right_gripper
+    kind: gripper
+    provider: dora

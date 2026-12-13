@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: openrobot.dev/v1alpha1
+kind: RobotPack
+
+metadata:
+  name: g1-23-dex1-isaac-sim
+  version: 0.1.0
+
+robot:
+  vendor: openrobot-sim
+  model: unitree_g1_23dof_dex1
+  embodiment: humanoid
+
+safetyPrimitives:
+  - name: estop
+    verb: robot.estop
+
+provides:
+  capabilities:
+    - id: robot.teleop.stream
+      version: 1.0.0
+      operations:
+        start:
+          protocol: dora
+          verb: action_joint
+          safetyTier: safe_motion
+        cancel:
+          protocol: dora
+          verb: estop
+          safetyTier: safe_motion
+    - id: robot.state.snapshot
+      version: 1.0.0
+      operations:
+        start:
+          protocol: dora
+          verb: joint_state
+          safetyTier: observe

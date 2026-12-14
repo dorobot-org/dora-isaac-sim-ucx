@@ -308,11 +308,15 @@ def test_live_isaac_build_and_stream(pytestconfig):
             )
             first = bridge.tick()["joint_state"].value
             # Wrist frames before the arm moves: physics runs in Fabric (no USD write-back), and
-            # the wrist cameras must still follow their links.
-            before = {}
+            # the wrist cameras must still follow their links. The first path-traced frames are
+            # noisy, so the reference is taken after about 1 s of frames.
+            before, seen = {}, dict.fromkeys(CAMERAS[1:], 0)
             deadline = time.monotonic() + 480
-            while set(before) != set(CAMERAS[1:]) and time.monotonic() < deadline:
-                before.update({name: stream.value for name, stream in bridge.tick().items() if name in CAMERAS[1:]})
+            while min(seen.values()) < 30 and time.monotonic() < deadline:
+                for name, stream in bridge.tick().items():
+                    if name in seen:
+                        before[name] = stream.value
+                        seen[name] += 1
                 time.sleep(0.02)
             target = first.copy()
             target[13] -= 0.25
@@ -344,9 +348,12 @@ def test_live_isaac_build_and_stream(pytestconfig):
             for name in CAMERAS:
                 assert streams[name].value.size == 640 * 480 * 3
                 assert np.ptp(streams[name].value) > 0
-            # Index 13 is the left shoulder pitch: the left wrist camera view must change.
-            moved = np.abs(streams["left_wrist_rgb"].value.astype(np.int16) - before["left_wrist_rgb"]).mean()
-            assert moved > 2.0, moved
+            # Only the left arm and gripper moved (indices 13 and 23): the left wrist view must
+            # change clearly more than the right wrist view, which only shows render noise.
+            moved = {
+                name: np.abs(streams[name].value.astype(np.int16) - before[name]).mean() for name in CAMERAS[1:]
+            }
+            assert moved["left_wrist_rgb"] > max(2.0, 2 * moved["right_wrist_rgb"]), moved
         finally:
             transport.close()
             try:

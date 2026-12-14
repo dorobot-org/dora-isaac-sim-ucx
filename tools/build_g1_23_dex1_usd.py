@@ -519,7 +519,7 @@ def run_frames(is_running, step, render, pacer, max_frames=0):
     return frames
 
 
-def play(app, out, port, camera_port, max_frames):
+def play(app, out, port, camera_port, max_frames, headless):
     import omni.graph.core as og
     import omni.usd
     from isaacsim.core.experimental.utils import app as app_utils
@@ -539,6 +539,13 @@ def play(app, out, port, camera_port, max_frames):
             prim.GetAttribute("inputs:port").Set(node_port)
     graph = og.get_graph_by_path(GRAPH)
     graph.set_disabled(True)
+    if headless:
+        # Nothing reads the headless 1280x720 viewport; rendering it costs a few ms per frame.
+        from omni.kit.viewport.utility import get_active_viewport
+
+        viewport = get_active_viewport()
+        if viewport is not None:
+            viewport.updates_enabled = False
     configure_physics(SimulationManager)
     app_utils.play()
     SimulationManager.step(steps=1)
@@ -636,7 +643,7 @@ def main(argv=None):
         if not args.play:
             build(out, urdf.resolve() if urdf else None, args.port, args.camera_port, spec)
         if args.play or args.build_and_play:
-            play(app, out, args.port, args.camera_port, args.frames)
+            play(app, out, args.port, args.camera_port, args.frames, headless=not args.gui)
     except Exception:
         traceback.print_exc()
         app.close(exit_code=1)

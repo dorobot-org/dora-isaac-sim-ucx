@@ -22,6 +22,7 @@ DEFAULT_OUT = ROOT / "scenes" / "generated" / "g1_shelf.usda"
 JOINT_MAP = ROOT / "scenes" / "g1_23_dex1_joint_map.yaml"
 ROBOT = "/World/G1"
 GRAPH = f"{ROBOT}/ActionGraph"
+PHYSICS_SCENE = "/World/Physics"
 PHYSICS_HZ = 120
 RENDER_HZ = 30
 # Each frame runs this many physics steps, then one app update (graph tick, control exchange, render).
@@ -435,10 +436,10 @@ def build(out, urdf, port, camera_port, spec):
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())
-    physics_scene = UsdPhysics.Scene.Define(stage, "/World/Physics")
+    physics_scene = UsdPhysics.Scene.Define(stage, PHYSICS_SCENE)
     physics_scene.CreateGravityDirectionAttr(Gf.Vec3f(0, 0, -1))
     physics_scene.CreateGravityMagnitudeAttr(9.81)
-    PhysxSchema.PhysxSceneAPI.Apply(physics_scene.GetPrim()).CreateTimeStepsPerSecondAttr(PHYSICS_HZ)
+    author_physics_scene(PhysxSchema.PhysxSceneAPI.Apply(physics_scene.GetPrim()))
     material = friction_material(stage, "/World/GripMaterial", 1.1)
     author_store(stage, spec, material)
     # Set the stage identifier before resolving a referenced URDF asset.
@@ -452,6 +453,7 @@ def build(out, urdf, port, camera_port, spec):
     # The native UCX state publisher omits DOF names. Record the exact order once
     # from PhysX and pass it to the bridge on startup.
     graph.set_disabled(True)
+    configure_physics(SimulationManager)
     app_utils.play()
     SimulationManager.step(steps=1)
     articulation = SingleArticulation(prim_path=art_root)
@@ -464,6 +466,33 @@ def build(out, urdf, port, camera_port, spec):
     spec.update(articulation_root=art_root, physx_dof_names=dof_names)
     out.with_suffix(".meta.json").write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
     print(f"Built {out} with {len(dof_names)} PhysX DOFs and three UCX cameras.", flush=True)
+
+
+def author_physics_scene(scene_api):
+    """120 Hz PhysX with CPU dynamics and broadphase, authored on the scene prim itself.
+
+    SimulationManager.set_device("cpu") only edits the physics scenes it is tracking. Authoring the
+    scene makes every play of the stage CPU-only, including the play that follows build() in the
+    same process (--build-and-play, the launcher default) and scenes built before this setting.
+    """
+    scene_api.CreateTimeStepsPerSecondAttr(PHYSICS_HZ)
+    scene_api.CreateEnableGPUDynamicsAttr(False)
+    scene_api.CreateBroadphaseTypeAttr("MBP")
+
+
+def physics_summary(simulation_manager, scene_prim, setting):
+    """One line with the physics device, Fabric state and scene settings the frame loop runs with."""
+
+    def attr(name):
+        attribute = scene_prim.GetAttribute(name)
+        return attribute.Get() if attribute else None
+
+    return (
+        f"G1 physics: device={simulation_manager.get_device()} fabric={simulation_manager.is_fabric_enabled()} "
+        f"gpu_dynamics={attr('physxScene:enableGPUDynamics')} broadphase={attr('physxScene:broadphaseType')} "
+        f"update_to_usd={setting('/physics/updateToUsd')} suppress_readback={setting('/physics/suppressReadback')} "
+        f"dt=1/{round(1 / simulation_manager.get_physics_dt())}"
+    )
 
 
 def configure_physics(simulation_manager):
@@ -520,6 +549,7 @@ def run_frames(is_running, step, render, pacer, max_frames=0):
 
 
 def play(app, out, port, camera_port, max_frames, headless):
+    import carb
     import omni.graph.core as og
     import omni.usd
     from isaacsim.core.experimental.utils import app as app_utils
@@ -527,12 +557,15 @@ def play(app, out, port, camera_port, max_frames, headless):
     from isaacsim.core.simulation_manager import SimulationManager
     from isaacsim.core.utils.stage import is_stage_loading, open_stage
     from isaacsim.ucx.core import add_listener, remove_listener
+    from pxr import PhysxSchema
 
     if not open_stage(str(out)):
         raise RuntimeError(f"Could not open {out}")
     while is_stage_loading():
         app.update()
     stage = omni.usd.get_context().get_stage()
+    # In memory only (play never saves): also covers scenes built before CPU physics was authored.
+    author_physics_scene(PhysxSchema.PhysxSceneAPI.Apply(stage.GetPrimAtPath(PHYSICS_SCENE)))
     for prim in stage.Traverse():
         node_port = ucx_port_for(prim.GetAttribute("node:type").Get() or "", port, camera_port)
         if node_port is not None:
@@ -576,6 +609,9 @@ def play(app, out, port, camera_port, max_frames, headless):
             return
         graph.set_disabled(False)
         app_utils.play()
+        print(physics_summary(
+            SimulationManager, stage.GetPrimAtPath(PHYSICS_SCENE), carb.settings.get_settings().get,
+        ), flush=True)
         # Real time: one frame (1 / RENDER_HZ of sim time) per 1 / RENDER_HZ of wall time.
         run_frames(
             lambda: app.is_running() and listener.is_connected(),

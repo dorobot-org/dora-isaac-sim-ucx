@@ -70,6 +70,55 @@ def test_physics_runs_on_cpu_with_fabric_at_120_hz(builder):
     assert calls == [("dt", pytest.approx(1 / 120)), ("device", "cpu"), ("fabric", True)]
 
 
+def test_physics_scene_itself_is_authored_for_120_hz_cpu_dynamics(builder):
+    # Authored on the stage, so every play of it runs on the CPU: also the play right after
+    # build() in --build-and-play (the launcher default), not only scenes SimulationManager tracks.
+    calls = []
+
+    class SceneApi:
+        def __getattr__(self, name):
+            return lambda value: calls.append((name, value))
+
+    builder.author_physics_scene(SceneApi())
+    assert calls == [
+        ("CreateTimeStepsPerSecondAttr", 120),
+        ("CreateEnableGPUDynamicsAttr", False),
+        ("CreateBroadphaseTypeAttr", "MBP"),
+    ]
+
+
+def test_physics_summary_reports_what_the_frame_loop_runs_with(builder):
+    class Sim:
+        get_device = staticmethod(lambda: "cpu")
+        is_fabric_enabled = staticmethod(lambda: True)
+        get_physics_dt = staticmethod(lambda: 1 / 120)
+
+    class Attribute:
+        def __init__(self, value):
+            self.value = value
+
+        def __bool__(self):
+            return self.value is not None
+
+        def Get(self):
+            return self.value
+
+    class Scene:
+        values = {"physxScene:enableGPUDynamics": False, "physxScene:broadphaseType": "MBP"}
+
+        def GetAttribute(self, name):
+            return Attribute(self.values.get(name))
+
+    settings = {"/physics/updateToUsd": False, "/physics/suppressReadback": False}
+    line = builder.physics_summary(Sim(), Scene(), settings.get)
+    assert line == (
+        "G1 physics: device=cpu fabric=True gpu_dynamics=False broadphase=MBP "
+        "update_to_usd=False suppress_readback=False dt=1/120"
+    )
+    Scene.values = {}
+    assert "gpu_dynamics=None broadphase=None" in builder.physics_summary(Sim(), Scene(), settings.get)
+
+
 def test_one_frame_is_four_120_hz_steps_and_one_30_hz_wall_period(builder):
     assert builder.PHYSICS_HZ == 120 and builder.RENDER_HZ == 30
     assert builder.STEPS_PER_FRAME == 4

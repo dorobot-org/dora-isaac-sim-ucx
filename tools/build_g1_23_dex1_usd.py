@@ -452,8 +452,9 @@ def build(out, urdf, port, camera_port, spec):
 
     # The native UCX state publisher omits DOF names. Record the exact order once
     # from PhysX and pass it to the bridge on startup.
+    # The scene is authored CPU-only. Fabric stays off here: enabling it before play() reopens the
+    # stage left the renderer without body poses (the wrist cameras stopped following the arms).
     graph.set_disabled(True)
-    configure_physics(SimulationManager)
     app_utils.play()
     SimulationManager.step(steps=1)
     articulation = SingleArticulation(prim_path=art_root)

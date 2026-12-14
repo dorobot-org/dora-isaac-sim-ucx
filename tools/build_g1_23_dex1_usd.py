@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 import traceback
 
 import yaml
@@ -23,6 +24,8 @@ ROBOT = "/World/G1"
 GRAPH = f"{ROBOT}/ActionGraph"
 PHYSICS_HZ = 120
 RENDER_HZ = 30
+# Each frame runs this many physics steps, then one app update (graph tick, control exchange, render).
+STEPS_PER_FRAME = PHYSICS_HZ // RENDER_HZ
 
 
 def scene_spec(urdf: Path | None) -> dict:
@@ -452,6 +455,59 @@ def build(out, urdf, port, spec):
     print(f"Built {out} with {len(dof_names)} PhysX DOFs and three UCX cameras.", flush=True)
 
 
+def configure_physics(simulation_manager):
+    """Run PhysX on the CPU and keep results in Fabric, without USD write-back.
+
+    A ~30-body scene does not need GPU dynamics. Left at the schema defaults, every step pays a GPU
+    sync and readback plus USD write-back (about 35 ms per frame), so the sim ran at 0.44x real time.
+    The cameras still follow the arm: the RTX renderer reads link poses from Fabric.
+    """
+    simulation_manager.set_physics_dt(1 / PHYSICS_HZ)
+    simulation_manager.set_device("cpu")
+    simulation_manager.enable_fabric(True)
+
+
+class WallClockPacer:
+    """Holds a loop to one iteration per ``period_s`` of wall time.
+
+    A late iteration is made up by the following ones as long as the loop is at most one period
+    behind. After a longer stall the backlog is dropped instead of running frames back to back.
+    """
+
+    def __init__(self, period_s, *, clock=time.perf_counter, sleep=time.sleep):
+        self.period_s = float(period_s)
+        self._clock = clock
+        self._sleep = sleep
+        self._deadline = None
+
+    def start(self):
+        self._deadline = self._clock() + self.period_s
+
+    def wait(self):
+        now = self._clock()
+        if self._deadline is None:
+            self._deadline = now
+        if self._deadline > now:
+            self._sleep(self._deadline - now)
+        elif now - self._deadline > self.period_s:
+            self._deadline = now
+        self._deadline += self.period_s
+
+
+def run_frames(is_running, step, render, pacer, max_frames=0):
+    """Advance the sim one frame (STEPS_PER_FRAME physics steps, one render) per pacer period."""
+    frames = 0
+    pacer.start()
+    while is_running():
+        step(STEPS_PER_FRAME)
+        render()
+        frames += 1
+        if max_frames and frames >= max_frames:
+            break
+        pacer.wait()
+    return frames
+
+
 def play(app, out, port, max_frames):
     import omni.graph.core as og
     import omni.usd
@@ -471,7 +527,7 @@ def play(app, out, port, max_frames):
             prim.GetAttribute("inputs:port").Set(port)
     graph = og.get_graph_by_path(GRAPH)
     graph.set_disabled(True)
-    SimulationManager.set_physics_dt(1 / PHYSICS_HZ)
+    configure_physics(SimulationManager)
     app_utils.play()
     SimulationManager.step(steps=1)
     RenderingManager.render()
@@ -486,13 +542,14 @@ def play(app, out, port, max_frames):
             return
         graph.set_disabled(False)
         app_utils.play()
-        frames = 0
-        while app.is_running() and listener.is_connected():
-            SimulationManager.step(steps=PHYSICS_HZ // RENDER_HZ)
-            RenderingManager.render()
-            frames += 1
-            if max_frames and frames >= max_frames:
-                break
+        # Real time: one frame (1 / RENDER_HZ of sim time) per 1 / RENDER_HZ of wall time.
+        run_frames(
+            lambda: app.is_running() and listener.is_connected(),
+            lambda steps: SimulationManager.step(steps=steps),
+            RenderingManager.render,
+            WallClockPacer(1 / RENDER_HZ),
+            max_frames,
+        )
     finally:
         graph.set_disabled(True)
         listener.stop_progress_thread()

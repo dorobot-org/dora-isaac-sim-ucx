@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,133 @@ BUILDER = ROOT / "tools" / "build_g1_23_dex1_usd.py"
 LAUNCHER = ROOT / "tools" / "run_g1_shelf_sim.sh"
 FLOW = ROOT / "examples" / "dataflow-g1-23-dex1-isaac-record.yml"
 CAMERAS = ["head_rgb", "left_wrist_rgb", "right_wrist_rgb"]
+
+
+@pytest.fixture(scope="module")
+def builder():
+    """Import the scene builder without Isaac Sim (its Isaac imports are function-local)."""
+    tools = str(ROOT / "tools")
+    sys.path.insert(0, tools)
+    try:
+        spec = importlib.util.spec_from_file_location("g1_shelf_builder_under_test", BUILDER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(tools)
+    return module
+
+
+class FakeClock:
+    """Wall clock for the pacer: sleeping advances it exactly, work advances it on demand."""
+
+    def __init__(self):
+        self.now = 100.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds > 0
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def work(self, seconds):
+        self.now += seconds
+
+
+def test_physics_runs_on_cpu_with_fabric_at_120_hz(builder):
+    calls = []
+
+    class Sim:
+        def set_physics_dt(self, dt):
+            calls.append(("dt", dt))
+
+        def set_device(self, device):
+            calls.append(("device", device))
+
+        def enable_fabric(self, enabled):
+            calls.append(("fabric", enabled))
+
+    builder.configure_physics(Sim())
+    assert calls == [("dt", pytest.approx(1 / 120)), ("device", "cpu"), ("fabric", True)]
+
+
+def test_one_frame_is_four_120_hz_steps_and_one_30_hz_wall_period(builder):
+    assert builder.PHYSICS_HZ == 120 and builder.RENDER_HZ == 30
+    assert builder.STEPS_PER_FRAME == 4
+    # One frame advances exactly the sim time the pacer gives it in wall time: RTF 1.0.
+    assert builder.STEPS_PER_FRAME / builder.PHYSICS_HZ == pytest.approx(1 / builder.RENDER_HZ)
+
+
+def test_pacer_holds_a_fast_loop_to_the_period_without_drift(builder):
+    clock = FakeClock()
+    pacer = builder.WallClockPacer(1 / 30, clock=clock, sleep=clock.sleep)
+    start = clock()
+    pacer.start()
+    for _ in range(300):
+        clock.work(0.024)
+        pacer.wait()
+    assert clock() - start == pytest.approx(10.0)
+    assert clock.sleeps == pytest.approx([1 / 30 - 0.024] * 300)
+
+
+def test_pacer_catches_up_a_late_frame_within_one_period(builder):
+    clock = FakeClock()
+    pacer = builder.WallClockPacer(1 / 30, clock=clock, sleep=clock.sleep)
+    start = clock()
+    pacer.start()
+    for work in (0.040, 0.020, 0.020, 0.020):  # 6.7 ms late, then on time
+        clock.work(work)
+        pacer.wait()
+    # The late frame does not sleep; the next one sleeps less, so 4 frames still take 4 periods.
+    assert clock.sleeps == pytest.approx([2 / 30 - 0.060, 1 / 30 - 0.020, 1 / 30 - 0.020])
+    assert clock() - start == pytest.approx(4 / 30)
+
+
+def test_pacer_drops_the_backlog_after_a_stall_instead_of_bursting(builder):
+    clock = FakeClock()
+    pacer = builder.WallClockPacer(1 / 30, clock=clock, sleep=clock.sleep)
+    pacer.start()
+    clock.work(0.200)  # a stall of several periods (e.g. first RTX frame, shader compile)
+    pacer.wait()
+    assert clock.sleeps == []
+    resumed = clock()
+    for _ in range(3):
+        clock.work(0.010)
+        pacer.wait()
+    # Every frame after the stall is paced to a full period; none run back to back.
+    assert clock.sleeps == pytest.approx([1 / 30 - 0.010] * 3)
+    assert clock() - resumed == pytest.approx(3 / 30)
+
+
+def test_frame_loop_steps_four_physics_steps_then_renders_once_per_paced_frame(builder):
+    clock = FakeClock()
+    pacer = builder.WallClockPacer(1 / 30, clock=clock, sleep=clock.sleep)
+    events = []
+
+    def step(steps):
+        events.append(("step", steps))
+        clock.work(0.006)
+
+    def render():
+        events.append(("render", None))
+        clock.work(0.023)
+
+    start = clock()
+    frames = builder.run_frames(lambda: True, step, render, pacer, max_frames=30)
+    assert frames == 30
+    assert events == [("step", 4), ("render", None)] * 30
+    # 29 paced periods plus the last frame's own work: the loop is held to 30 Hz wall clock.
+    assert clock() - start == pytest.approx(29 / 30 + 0.029)
+
+
+def test_frame_loop_stops_when_the_bridge_disconnects(builder):
+    clock = FakeClock()
+    pacer = builder.WallClockPacer(1 / 30, clock=clock, sleep=clock.sleep)
+    connected = iter([True, True, False])
+    frames = builder.run_frames(lambda: next(connected), lambda steps: None, lambda: None, pacer)
+    assert frames == 2
 
 
 def test_dry_run_specs_the_articulation_and_shelf_without_isaac(tmp_path):

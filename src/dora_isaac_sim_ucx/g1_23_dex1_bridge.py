@@ -98,6 +98,7 @@ class G1IsaacBridge:
         self._last_event_ns = None
         self._estopped = False
         self._estop_reason = None
+        self._estop_id = None
         self._release_id = None
         # Actions stamped at or before this were captured before the last release.
         self._release_floor_ns = None
@@ -150,11 +151,14 @@ class G1IsaacBridge:
         if sample is not None:
             self._hold_position(sample, preserve_preload=preserve_preload)
 
-    def estop(self, reason: str = "estop") -> None:
+    def estop(self, reason: str = "estop", estop_id: str | None = None) -> None:
         """Latch a position brake until `release`.
 
-        A repeated estop while latched changes nothing: the first reason is kept.
+        A repeated estop while latched keeps the first reason, but a given `estop_id`
+        always replaces the previous one so the gate can confirm its newest request.
         """
+        if estop_id is not None:
+            self._estop_id = estop_id
         if not self._estopped:
             self._estopped = True
             self._estop_reason = reason
@@ -170,6 +174,7 @@ class G1IsaacBridge:
             return
         self._estopped = False
         self._estop_reason = None
+        self._estop_id = None
         # Drop actions buffered before the release (strictly later stamps only).
         self._release_floor_ns = self._clock()
         self._hold(preserve_preload=False)
@@ -185,8 +190,8 @@ class G1IsaacBridge:
         else:
             state = "HOLDING"
         return {
-            "state": state, "estop_reason": self._estop_reason, "release_id": self._release_id,
-            "fault": fault, "ts_ns": self._utc_ns(),
+            "state": state, "estop_reason": self._estop_reason, "estop_id": self._estop_id,
+            "release_id": self._release_id, "fault": fault, "ts_ns": self._utc_ns(),
         }
 
     def xr_gesture(self, value) -> bool:
@@ -389,7 +394,9 @@ def _payload_json_field(pa, value, key, default=None):
 def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output):
     """Apply one dora INPUT event to `bridge`, publishing status and sensor outputs."""
     if port == "estop":
-        bridge.estop(_payload_json_field(pa, value, "reason", "estop"))
+        bridge.estop(
+            _payload_json_field(pa, value, "reason", "estop"), _payload_json_field(pa, value, "id"),
+        )
         send_status(bridge.robot_status(), True)
     elif port == "release":
         release_id = _payload_json_field(pa, value, "id")

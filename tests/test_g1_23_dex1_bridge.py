@@ -286,7 +286,7 @@ def test_fault_reports_fault(bridge_module):
     sim.transport.fault_reason = lambda: "ucx down"
     status = sim.robot_status()
     assert (status["state"], status["fault"]) == ("FAULT", "ucx down")
-    assert set(status) == {"state", "estop_reason", "release_id", "fault", "ts_ns"}
+    assert set(status) == {"state", "estop_reason", "estop_id", "release_id", "fault", "ts_ns"}
     sim.estop()
     assert sim.robot_status()["state"] == "ESTOPPED"
 
@@ -348,3 +348,33 @@ def test_tick_still_sends_samples_and_periodic_status(bridge_module):
     assert "joint_state" in outputs
     assert sum(name.startswith("image_") for name in outputs) == 3
     assert statuses and statuses[-1][1] is False
+
+
+def test_estop_id_is_echoed_and_the_latest_wins(bridge_module):
+    bridge, statuses = make_fake_bridge(bridge_module), []
+    feed_input(bridge_module, bridge, "estop", '{"reason": "ws_stop", "id": "e1"}', statuses)
+    assert statuses[-1][0]["state"] == "ESTOPPED" and statuses[-1][0]["estop_id"] == "e1"
+    feed_input(bridge_module, bridge, "estop", '{"reason": "vendor", "id": "e2"}', statuses)
+    assert statuses[-1][0]["estop_id"] == "e2" and statuses[-1][0]["estop_reason"] == "ws_stop"
+    feed_input(bridge_module, bridge, "release", '{"id": "r1"}', statuses)
+    assert statuses[-1][0]["state"] == "HOLDING" and statuses[-1][0]["estop_id"] is None
+
+
+def test_estop_without_id_latches_with_null_estop_id(bridge_module):
+    bridge, statuses = make_fake_bridge(bridge_module), []
+    feed_input(bridge_module, bridge, "estop", '{"reason": "x"}', statuses)
+    assert statuses[-1][0]["state"] == "ESTOPPED" and statuses[-1][0]["estop_id"] is None
+    assert "estop_id" in bridge.robot_status()
+
+
+def test_non_string_estop_id_is_treated_as_no_id(bridge_module):
+    bridge, statuses = make_fake_bridge(bridge_module), []
+    feed_input(bridge_module, bridge, "estop", '{"reason": "x", "id": 7}', statuses)
+    assert statuses[-1][0]["state"] == "ESTOPPED" and statuses[-1][0]["estop_id"] is None
+
+
+def test_xr_gesture_latch_sets_no_estop_id(bridge_module):
+    bridge = make_fake_bridge(bridge_module)
+    assert bridge.xr_gesture('{"gesture": "BOTH_PALMS_STOP", "target_type": "stop"}')
+    status = bridge.robot_status()
+    assert status["state"] == "ESTOPPED" and status["estop_id"] is None

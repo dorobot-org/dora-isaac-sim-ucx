@@ -386,6 +386,37 @@ def _payload_json_field(pa, value, key, default=None):
     return field if isinstance(field, str) and field else default
 
 
+def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output):
+    """Apply one dora INPUT event to `bridge`, publishing status and sensor outputs."""
+    if port == "estop":
+        bridge.estop(_payload_json_field(pa, value, "reason", "estop"))
+        send_status(bridge.robot_status(), True)
+    elif port == "release":
+        release_id = _payload_json_field(pa, value, "id")
+        if release_id is None:
+            log.warning("Ignoring malformed release payload: no string 'id'")
+        else:
+            bridge.release(release_id)
+            send_status(bridge.robot_status(), True)
+    elif port == "xr_gesture":
+        if pa.types.is_uint8(value.type):
+            bridge.xr_gesture(value.to_numpy(zero_copy_only=False).tobytes())
+        elif len(value) == 1:
+            bridge.xr_gesture(value[0].as_py())
+    elif port == "action_joint":
+        bridge.action_joint(value, metadata)
+    elif port == "tick":
+        try:
+            outputs = bridge.tick()
+        except ConnectionError as exc:
+            send_status({**bridge.robot_status(), "state": "FAULT", "fault": str(exc)}, True)
+            raise
+        send_status(bridge.robot_status(), False)
+        for name, sample in outputs.items():
+            output = f"image_{name}" if name in CAMERA_NAMES else name
+            send_output(output, pa.array(sample.value), sample.metadata)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("fake", "ucx"), default="fake")
@@ -430,6 +461,9 @@ def main(argv=None):
             node.send_output("robot_status", pa.array([json.dumps(status)]))
             last_status, last_status_ns = key, now
 
+    def send_output(output, array, metadata=None):
+        node.send_output(output, array, metadata=metadata)
+
     try:
         if live:
             transport.start()
@@ -438,33 +472,10 @@ def main(argv=None):
                 break
             if event["type"] != "INPUT":
                 continue
-            port = event["id"]
-            if port == "estop":
-                bridge.estop(_payload_json_field(pa, event["value"], "reason", "estop"))
-            elif port == "release":
-                release_id = _payload_json_field(pa, event["value"], "id")
-                if release_id is None:
-                    log.warning("Ignoring malformed release payload: no string 'id'")
-                else:
-                    bridge.release(release_id)
-            elif port == "xr_gesture":
-                value = event["value"]
-                if pa.types.is_uint8(value.type):
-                    bridge.xr_gesture(value.to_numpy(zero_copy_only=False).tobytes())
-                elif len(value) == 1:
-                    bridge.xr_gesture(value[0].as_py())
-            elif port == "action_joint":
-                bridge.action_joint(event["value"], event["metadata"])
-            elif port == "tick":
-                try:
-                    outputs = bridge.tick()
-                except ConnectionError as exc:
-                    send_status({**bridge.robot_status(), "state": "FAULT", "fault": str(exc)}, force=True)
-                    raise
-                send_status(bridge.robot_status())
-                for name, sample in outputs.items():
-                    output = f"image_{name}" if name in CAMERA_NAMES else name
-                    node.send_output(output, pa.array(sample.value), metadata=sample.metadata)
+            handle_input(
+                bridge, event["id"], event["value"], event["metadata"], pa=pa,
+                send_status=send_status, send_output=send_output,
+            )
     finally:
         if live:
             transport.close()

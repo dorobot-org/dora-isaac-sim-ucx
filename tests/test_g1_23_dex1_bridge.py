@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pytest
 import yaml
 
@@ -310,3 +311,40 @@ def test_payload_json_field_tolerates_malformed(bridge_module):
     assert field(pa, pa.array(list(b'{"id": "r2"}'), pa.uint8()), "id") == "r2"
     for bad in (pa.array(["nope"]), pa.array([]), pa.array(["[1]"]), pa.array(['{"id": 3}'])):
         assert field(pa, bad, "id", "d") == "d"
+
+
+def make_fake_bridge(bridge_module):
+    return bridge_module.G1FakeSim(mono_ns=Clock())
+
+
+def feed_input(bridge_module, bridge, port, payload, statuses, outputs=None, metadata=None):
+    bridge_module.handle_input(
+        bridge, port, pa.array([payload]), metadata or {}, pa=pa,
+        send_status=lambda status, force: statuses.append((status, force)),
+        send_output=lambda name, value, meta=None: outputs.append(name) if outputs is not None else None,
+    )
+
+
+def test_estop_and_release_send_status_immediately(bridge_module):
+    bridge, statuses = make_fake_bridge(bridge_module), []
+    feed_input(bridge_module, bridge, "estop", '{"reason": "ws_stop"}', statuses)
+    assert statuses[-1][0]["state"] == "ESTOPPED" and statuses[-1][1] is True
+    feed_input(bridge_module, bridge, "release", '{"id": "r1"}', statuses)
+    assert statuses[-1][0]["state"] == "HOLDING" and statuses[-1][0]["release_id"] == "r1"
+    assert statuses[-1][1] is True
+
+
+def test_malformed_release_sends_no_status(bridge_module):
+    bridge, statuses = make_fake_bridge(bridge_module), []
+    feed_input(bridge_module, bridge, "estop", '{"reason": "ws_stop"}', [])
+    feed_input(bridge_module, bridge, "release", '{"reason": "no id"}', statuses)
+    assert statuses == []
+    assert bridge.robot_status()["state"] == "ESTOPPED"
+
+
+def test_tick_still_sends_samples_and_periodic_status(bridge_module):
+    bridge, statuses, outputs = make_fake_bridge(bridge_module), [], []
+    feed_input(bridge_module, bridge, "tick", "{}", statuses, outputs)
+    assert "joint_state" in outputs
+    assert sum(name.startswith("image_") for name in outputs) == 3
+    assert statuses and statuses[-1][1] is False

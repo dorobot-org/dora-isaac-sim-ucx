@@ -25,7 +25,11 @@ The default build writes `scenes/generated/g1_shelf.usda` and
 for the bridge. Use `--build-only` to export the scene or `--play` to reuse
 it. When setting `--out` to a different scene, set `G1_SCENE_METADATA` in
 the Dora process to the corresponding absolute metadata path. The default
-UCX port is 50008. Set `ISAAC_UCX_PORT` in both terminals to use another port.
+UCX port is 50008. It carries joint state, IMU and joint commands. The cameras
+use a second UCX listener on the next port (50009 by default), so camera frames
+don't delay the control traffic. Set `ISAAC_UCX_PORT` in both terminals to use
+another port. To move only the camera listener, set `ISAAC_UCX_CAMERA_PORT` (or
+pass `--camera-port`) to the same value in both terminals.
 
 The procedural model is self-contained. To import a textured model, provide a
 mesh-resolved URDF for the G1 23-DOF with both Dex1-1 grippers in

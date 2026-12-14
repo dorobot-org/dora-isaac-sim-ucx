@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib.util
+import os
 from pathlib import Path
+import sys
+import time
 
 import numpy as np
 import pyarrow as pa
@@ -378,3 +381,261 @@ def test_xr_gesture_latch_sets_no_estop_id(bridge_module):
     assert bridge.xr_gesture('{"gesture": "BOTH_PALMS_STOP", "target_type": "stop"}')
     status = bridge.robot_status()
     assert status["state"] == "ESTOPPED" and status["estop_id"] is None
+
+
+# ------------------------------------------------------------------ camera endpoint (UCX fakes)
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+class FakeRequest:
+    def __init__(self, completed):
+        self.completed = completed
+
+    def check_error(self):
+        pass
+
+
+class FakeEndpoint:
+    def __init__(self, worker, port):
+        self.worker, self.port = worker, port
+        self.alive = True
+        self.closed = False
+        self.payloads = {}  # tag -> [bytes, ...] delivered to the next receives, in order
+        self.recv_tags = []
+        self.send_tags = []
+
+    def raise_on_error(self):
+        pass
+
+    def tag_recv(self, array, tag):
+        self.recv_tags.append(tag.value)
+        queue = self.payloads.get(tag.value)
+        if not queue:
+            return FakeRequest(False)
+        data = queue.pop(0)
+        buffer = array.obj
+        if isinstance(buffer, np.ndarray):
+            buffer[:len(data)] = np.frombuffer(data, dtype=np.uint8)
+        else:
+            buffer.data = data
+        return FakeRequest(True)
+
+    def tag_send(self, array, tag):
+        self.send_tags.append(tag.value)
+        return FakeRequest(True)
+
+    def close_blocking(self, period, max_attempts):
+        self.closed = True
+
+
+class FakeUcx:
+    """Stands in for rmm and ucxx's libucxx so UcxTransport's wiring runs without UCX or a GPU."""
+
+    def __init__(self, refuse_ports=()):
+        self.refuse_ports = set(refuse_ports)
+        self.workers = []
+        self.endpoints = {}
+        self.payloads = {}  # port -> {tag: [bytes, ...]}
+        fake = self
+
+        class DeviceBuffer:
+            def __init__(self, size):
+                self.size = size
+                self.data = b""
+
+            def copy_to_host(self):
+                return np.frombuffer(self.data, dtype=np.uint8)
+
+        class Worker:
+            def __init__(self, ctx, *flags):
+                self.progress = False
+                self.cancelled = False
+                fake.workers.append(self)
+
+            def start_progress_thread(self, polling):
+                self.progress = True
+
+            def stop_progress_thread(self):
+                self.progress = False
+
+            def cancel_inflight_requests(self):
+                self.cancelled = True
+
+            def create_endpoint_from_hostname(self, host, port, error_handling):
+                if port in fake.refuse_ports:
+                    raise RuntimeError(f"connection refused on {port}")
+                endpoint = FakeEndpoint(self, port)
+                endpoint.payloads = fake.payloads.get(port, {})
+                fake.endpoints[port] = endpoint
+                return endpoint
+
+        class Array:
+            def __init__(self, obj):
+                self.obj = obj
+
+        class Tag:
+            def __init__(self, value):
+                self.value = value
+
+        self.rmm = type(sys)("rmm")
+        self.rmm.DeviceBuffer = DeviceBuffer
+        self.libucxx = type(sys)("ucxx._lib.libucxx")
+        self.libucxx.UCXContext = lambda: object()
+        self.libucxx.UCXWorker = Worker
+        self.libucxx.UCXXTag = Tag
+        self.arr = type(sys)("ucxx._lib.arr")
+        self.arr.Array = Array
+        self.ucxx = type(sys)("ucxx")
+        self.lib = type(sys)("ucxx._lib")
+        self.ucxx._lib = self.lib
+        self.lib.libucxx, self.lib.arr = self.libucxx, self.arr
+
+    def install(self, monkeypatch):
+        for name, module in (("rmm", self.rmm), ("ucxx", self.ucxx), ("ucxx._lib", self.lib),
+                             ("ucxx._lib.libucxx", self.libucxx), ("ucxx._lib.arr", self.arr)):
+            monkeypatch.setitem(sys.modules, name, module)
+        for name in ("UCX_CM_USE_ALL_DEVICES", "UCX_TLS", "UCX_NET_DEVICES"):
+            monkeypatch.setenv(name, os.environ.get(name, "test"))
+
+
+def _wait_for(predicate, timeout_s=2.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+def _live_transport(bridge_module, **kwargs):
+    from dora_isaac_sim_ucx.transport import UcxTransport
+
+    return UcxTransport(
+        num_joints=27, drain_camera=False, drain_imu=True,
+        extra_camera_tags=tuple(bridge_module.CAMERA_TAGS.values()), settle_s=0,
+        connect_timeout_s=1.0, connect_retry_s=0.01, **kwargs,
+    )
+
+
+def _script_isaac(fake, bridge_module, control_port, camera_port):
+    from dora_isaac_sim_ucx.wire_codec import TAG_JOINT_STATE, encode_joint_state
+
+    head = bridge_module.CAMERA_TAGS["head_rgb"]
+    pixels = bytes(range(256)) * 3600  # 640 x 480 x 3
+    fake.payloads[control_port] = {TAG_JOINT_STATE: [encode_joint_state(np.zeros(27), np.zeros(27), 1_000)]}
+    meta = (FIXTURES / "image_meta.bin").read_bytes()
+    fake.payloads.setdefault(camera_port, {})[head] = [meta, pixels]
+    return head, pixels
+
+
+def test_camera_port_gets_its_own_worker_and_endpoint(bridge_module, monkeypatch):
+    from dora_isaac_sim_ucx.wire_codec import TAG_IMU, TAG_JOINT_COMMAND, TAG_JOINT_STATE, TAG_TIME
+
+    fake = FakeUcx()
+    fake.install(monkeypatch)
+    head, pixels = _script_isaac(fake, bridge_module, 50008, 50009)
+    transport = _live_transport(bridge_module, port=50008, camera_port=50009)
+    transport.start()
+    try:
+        assert _wait_for(lambda: transport._latest_cameras.get(head) is not None)
+        frame = transport.pop_tagged_camera_frame(head)
+    finally:
+        transport.close()
+
+    control, camera = fake.endpoints[50008], fake.endpoints[50009]
+    assert control.worker is not camera.worker and len(fake.workers) == 2
+    # Joint state, clock, IMU and the command replies stay on the control endpoint ...
+    assert set(control.recv_tags) == {TAG_JOINT_STATE, TAG_TIME, TAG_IMU}
+    assert set(control.send_tags) == {TAG_JOINT_COMMAND}
+    # ... and every image receive (metadata and tensor) goes to the camera endpoint.
+    assert set(camera.recv_tags) == set(bridge_module.CAMERA_TAGS.values())
+    assert camera.recv_tags.count(head) == 3  # metadata, tensor, next metadata
+    assert camera.send_tags == []
+    assert (frame.width, frame.height, frame.encoding) == (640, 480, "rgb8")
+    assert frame.data == pixels
+    assert control.closed and camera.closed
+    assert all(worker.cancelled and not worker.progress for worker in fake.workers)
+
+
+def test_without_camera_port_images_share_the_control_endpoint(bridge_module, monkeypatch):
+    fake = FakeUcx()
+    fake.install(monkeypatch)
+    head, pixels = _script_isaac(fake, bridge_module, 50008, 50008)
+    transport = _live_transport(bridge_module, port=50008)
+    transport.start()
+    try:
+        assert _wait_for(lambda: transport._latest_cameras.get(head) is not None)
+        assert transport.pop_tagged_camera_frame(head).data == pixels
+    finally:
+        transport.close()
+    assert list(fake.endpoints) == [50008] and len(fake.workers) == 1
+    assert set(bridge_module.CAMERA_TAGS.values()) <= set(fake.endpoints[50008].recv_tags)
+
+
+def test_camera_endpoint_disconnect_is_a_fault(bridge_module, monkeypatch):
+    fake = FakeUcx()
+    fake.install(monkeypatch)
+    _script_isaac(fake, bridge_module, 50008, 50009)
+    transport = _live_transport(bridge_module, port=50008, camera_port=50009)
+    transport.start()
+    try:
+        fake.endpoints[50009].alive = False
+        assert _wait_for(lambda: transport.fault_reason() is not None)
+        assert "camera" in transport.fault_reason()
+    finally:
+        transport.close()
+
+
+def test_unreachable_camera_port_fails_start_and_closes_both(bridge_module, monkeypatch):
+    fake = FakeUcx(refuse_ports={50009})
+    fake.install(monkeypatch)
+    _script_isaac(fake, bridge_module, 50008, 50009)
+    transport = _live_transport(bridge_module, port=50008, camera_port=50009)
+    transport.connect_timeout_s = 0.05
+    with pytest.raises(ConnectionError, match="camera.*50009"):
+        transport.start()
+    assert fake.endpoints[50008].closed
+    assert all(not worker.progress for worker in fake.workers)
+
+
+def test_camera_port_must_differ_from_the_control_port(bridge_module):
+    with pytest.raises(ValueError, match="camera"):
+        _live_transport(bridge_module, port=50008, camera_port=50008)
+
+
+@pytest.fixture
+def no_port_env(monkeypatch):
+    monkeypatch.delenv("ISAAC_UCX_PORT", raising=False)
+    monkeypatch.delenv("ISAAC_UCX_CAMERA_PORT", raising=False)
+    return monkeypatch
+
+
+def test_bridge_camera_port_defaults_to_the_port_after_the_control_port(bridge_module, no_port_env):
+    args = bridge_module.parse_args(["--backend", "ucx"])
+    assert (args.port, args.camera_port) == (50008, 50009)
+    args = bridge_module.parse_args(["--backend", "ucx", "--port", "50100"])
+    assert (args.port, args.camera_port) == (50100, 50101)
+    no_port_env.setenv("ISAAC_UCX_PORT", "50200")
+    assert bridge_module.parse_args([]).camera_port == 50201
+
+
+def test_bridge_camera_port_from_env_or_flag(bridge_module, no_port_env):
+    no_port_env.setenv("ISAAC_UCX_CAMERA_PORT", "50300")
+    assert bridge_module.parse_args([]).camera_port == 50300
+    assert bridge_module.parse_args(["--camera-port", "50400"]).camera_port == 50400
+
+
+def test_bridge_rejects_camera_port_equal_to_control_port(bridge_module, no_port_env, capsys):
+    with pytest.raises(SystemExit):
+        bridge_module.parse_args(["--port", "50008", "--camera-port", "50008"])
+    assert "--camera-port" in capsys.readouterr().err
+
+
+def test_bridge_live_transport_connects_cameras_on_the_camera_port(bridge_module, no_port_env):
+    args = bridge_module.parse_args(["--backend", "ucx", "--host", "10.0.0.2"])
+    transport = bridge_module.ucx_transport(args, MAP)
+    assert (transport.host, transport.port, transport.camera_port) == ("10.0.0.2", 50008, 50009)
+    assert transport.num_joints == len(MAP["ucx_joint_names"])
+    assert set(transport._camera_tags) == set(bridge_module.CAMERA_TAGS.values())
+    assert transport.drain_imu

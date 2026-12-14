@@ -26,6 +26,10 @@ PHYSICS_HZ = 120
 RENDER_HZ = 30
 # Each frame runs this many physics steps, then one app update (graph tick, control exchange, render).
 STEPS_PER_FRAME = PHYSICS_HZ // RENDER_HZ
+UCX_NODES = "isaacsim.ucx.nodes."
+CAMERA_HELPER = f"{UCX_NODES}UCXCameraHelper"
+# Seconds to wait for the bridge's camera endpoint once its control endpoint has connected.
+CAMERA_CONNECT_TIMEOUT_S = 30
 
 
 def scene_spec(urdf: Path | None) -> dict:
@@ -337,7 +341,14 @@ def author_sensors(stage, spec):
     return camera_paths, imu_path
 
 
-def author_ucx_graph(art_root, camera_paths, imu_path, spec, port):
+def ucx_port_for(node_type, port, camera_port):
+    """Camera frames get their own UCX listener so they never queue ahead of the control traffic."""
+    if node_type == CAMERA_HELPER:
+        return camera_port
+    return port if node_type.startswith(UCX_NODES) else None
+
+
+def author_ucx_graph(art_root, camera_paths, imu_path, spec, port, camera_port):
     import omni.graph.core as og
     from pxr import Sdf
 
@@ -390,7 +401,7 @@ def author_ucx_graph(art_root, camera_paths, imu_path, spec, port):
             (f"{render}.inputs:width", spec["cameras"][name]["width"]),
             (f"{render}.inputs:height", spec["cameras"][name]["height"]),
             (f"{render}.inputs:enabled", True),
-            (f"{camera}.inputs:port", port),
+            (f"{camera}.inputs:port", camera_port),
             (f"{camera}.inputs:tag", spec["ucx_tags"][name]),
             (f"{camera}.inputs:sendCudaBuffer", True),
             (f"{camera}.inputs:useSystemTime", True),
@@ -410,7 +421,7 @@ def author_ucx_graph(art_root, camera_paths, imu_path, spec, port):
     return graph
 
 
-def build(out, urdf, port, spec):
+def build(out, urdf, port, camera_port, spec):
     import omni.usd
     from isaacsim.core.experimental.utils import app as app_utils
     from isaacsim.core.prims import SingleArticulation
@@ -435,7 +446,7 @@ def build(out, urdf, port, spec):
     stage = context.get_stage()
     art_root = import_robot(stage, urdf, out) if urdf else author_procedural_robot(stage, spec, material)
     cameras, imu = author_sensors(stage, spec)
-    graph = author_ucx_graph(art_root, cameras, imu, spec, port)
+    graph = author_ucx_graph(art_root, cameras, imu, spec, port, camera_port)
     stage.GetRootLayer().Save()
 
     # The native UCX state publisher omits DOF names. Record the exact order once
@@ -508,7 +519,7 @@ def run_frames(is_running, step, render, pacer, max_frames=0):
     return frames
 
 
-def play(app, out, port, max_frames):
+def play(app, out, port, camera_port, max_frames):
     import omni.graph.core as og
     import omni.usd
     from isaacsim.core.experimental.utils import app as app_utils
@@ -523,8 +534,9 @@ def play(app, out, port, max_frames):
         app.update()
     stage = omni.usd.get_context().get_stage()
     for prim in stage.Traverse():
-        if (prim.GetAttribute("node:type").Get() or "").startswith("isaacsim.ucx.nodes."):
-            prim.GetAttribute("inputs:port").Set(port)
+        node_port = ucx_port_for(prim.GetAttribute("node:type").Get() or "", port, camera_port)
+        if node_port is not None:
+            prim.GetAttribute("inputs:port").Set(node_port)
     graph = og.get_graph_by_path(GRAPH)
     graph.set_disabled(True)
     configure_physics(SimulationManager)
@@ -534,11 +546,26 @@ def play(app, out, port, max_frames):
     app_utils.pause()
 
     listener = add_listener(port)
+    camera_listener = None
     try:
-        print(f"G1 shelf ready on UCX port {listener.get_port()}. Waiting for the Dora bridge.", flush=True)
+        camera_listener = add_listener(camera_port)
+        print(
+            f"G1 shelf ready on UCX port {listener.get_port()} (cameras on {camera_listener.get_port()}). "
+            "Waiting for the Dora bridge.", flush=True,
+        )
         while app.is_running() and not listener.wait_for_connection(timeout_ms=100):
             app.update()
         if not listener.is_connected():
+            return
+        deadline = time.monotonic() + CAMERA_CONNECT_TIMEOUT_S
+        while app.is_running() and not camera_listener.wait_for_connection(timeout_ms=100):
+            app.update()
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"The Dora bridge connected on UCX port {port} but not on the camera port {camera_port}; "
+                    "give both processes the same --camera-port / ISAAC_UCX_CAMERA_PORT."
+                )
+        if not camera_listener.is_connected():
             return
         graph.set_disabled(False)
         app_utils.play()
@@ -555,14 +582,21 @@ def play(app, out, port, max_frames):
         listener.stop_progress_thread()
         listener.shutdown()
         remove_listener(port)
+        if camera_listener is not None:
+            camera_listener.shutdown()
+            remove_listener(camera_port)
         app_utils.stop()
 
 
-def main(argv=None):
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--urdf", type=Path, default=os.environ.get("G1_URDF"))
     parser.add_argument("--port", type=int, default=os.environ.get("ISAAC_UCX_PORT", 50008))
+    parser.add_argument(
+        "--camera-port", type=int, default=os.environ.get("ISAAC_UCX_CAMERA_PORT"),
+        help="UCX listener for the camera frames (default: --port + 1)",
+    )
     parser.add_argument("--frames", type=int, default=0, help="Stop after this many rendered frames")
     parser.add_argument("--gui", action="store_true", help="Open the Isaac Sim viewport")
     mode = parser.add_mutually_exclusive_group()
@@ -571,10 +605,19 @@ def main(argv=None):
     mode.add_argument("--play", action="store_true", help="Play an already built scene")
     mode.add_argument("--build-and-play", action="store_true")
     args = parser.parse_args(argv)
+    if args.urdf is not None and not args.urdf.is_file():
+        parser.error(f"URDF file does not exist: {args.urdf}")
+    if args.camera_port is None:
+        args.camera_port = args.port + 1
+    if args.camera_port == args.port:
+        parser.error("--camera-port must differ from --port")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     local_urdf = ROOT / "scenes" / "assets" / "g1_23_dex1.urdf"
     urdf = args.urdf or (local_urdf if local_urdf.is_file() else None)
-    if urdf is not None and not urdf.is_file():
-        parser.error(f"URDF file does not exist: {urdf}")
     spec = scene_spec(urdf)
     if args.dry_run:
         print(json.dumps(spec, indent=2))
@@ -591,9 +634,9 @@ def main(argv=None):
     try:
         out = args.out.resolve()
         if not args.play:
-            build(out, urdf.resolve() if urdf else None, args.port, spec)
+            build(out, urdf.resolve() if urdf else None, args.port, args.camera_port, spec)
         if args.play or args.build_and_play:
-            play(app, out, args.port, args.frames)
+            play(app, out, args.port, args.camera_port, args.frames)
     except Exception:
         traceback.print_exc()
         app.close(exit_code=1)

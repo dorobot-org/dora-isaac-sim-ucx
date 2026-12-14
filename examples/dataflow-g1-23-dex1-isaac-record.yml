@@ -6,6 +6,9 @@
 # dorobot recorder records episodes on dorobot/g1-shelf-sim/recorder/cmd. Start a Zenoh router
 # first: `dorobot zenoh-router --listen tcp/127.0.0.1:7447`.
 # dataflow-g1-23-dex1-fake-record.yml is this file with `--backend fake` (no Isaac Sim needed).
+# isaac_g1 connects to two UCX listeners of tools/run_g1_shelf_sim.sh: ISAAC_UCX_PORT (default 50008)
+# for joint state, IMU and commands, and ISAAC_UCX_CAMERA_PORT (default ISAAC_UCX_PORT + 1) for the
+# three cameras. Give the simulator and `dora start` the same values.
 nodes:
   - id: xr_teleop
     path: python

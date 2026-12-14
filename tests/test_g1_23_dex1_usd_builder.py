@@ -214,6 +214,50 @@ def test_launcher_is_executable_and_supports_dry_run():
     assert json.loads(result.stdout)["dora_joint_count"] == 25
     help_result = subprocess.run([str(LAUNCHER), "--help"], check=True, capture_output=True, text=True)
     assert "--gui" in help_result.stdout
+    assert "--camera-port" in help_result.stdout
+
+
+def test_launcher_passes_both_ucx_ports_into_the_container():
+    text = LAUNCHER.read_text()
+    assert "--env ISAAC_UCX_PORT " in text
+    assert "--env ISAAC_UCX_CAMERA_PORT " in text
+
+
+def test_camera_helpers_get_the_camera_port_and_other_ucx_nodes_the_control_port(builder):
+    ucx = "isaacsim.ucx.nodes."
+    assert builder.ucx_port_for(ucx + "UCXCameraHelper", 50008, 50009) == 50009
+    for node in ("UCXPublishJointState", "UCXPublishClock", "UCXPublishImu", "UCXSubscribeJointCommand"):
+        assert builder.ucx_port_for(ucx + node, 50008, 50009) == 50008
+    for node_type in ("omni.graph.action.OnPlaybackTick", "isaacsim.core.nodes.IsaacCreateRenderProduct", ""):
+        assert builder.ucx_port_for(node_type, 50008, 50009) is None
+
+
+@pytest.fixture
+def no_port_env(monkeypatch):
+    monkeypatch.delenv("ISAAC_UCX_PORT", raising=False)
+    monkeypatch.delenv("ISAAC_UCX_CAMERA_PORT", raising=False)
+    return monkeypatch
+
+
+def test_builder_camera_port_defaults_to_the_port_after_the_control_port(builder, no_port_env):
+    args = builder.parse_args([])
+    assert (args.port, args.camera_port) == (50008, 50009)
+    args = builder.parse_args(["--play", "--port", "50100"])
+    assert (args.port, args.camera_port) == (50100, 50101)
+    no_port_env.setenv("ISAAC_UCX_PORT", "50200")
+    assert builder.parse_args([]).camera_port == 50201
+
+
+def test_builder_camera_port_from_env_or_flag(builder, no_port_env):
+    no_port_env.setenv("ISAAC_UCX_CAMERA_PORT", "50300")
+    assert builder.parse_args([]).camera_port == 50300
+    assert builder.parse_args(["--camera-port", "50400"]).camera_port == 50400
+
+
+def test_builder_rejects_camera_port_equal_to_control_port(builder, no_port_env, capsys):
+    with pytest.raises(SystemExit):
+        builder.parse_args(["--port", "50008", "--camera-port", "50008"])
+    assert "--camera-port" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(
@@ -228,17 +272,23 @@ def test_live_isaac_build_and_stream(pytestconfig):
     cache = pytestconfig.cache.mkdir("g1-live")
     with tempfile.TemporaryDirectory(dir=cache, prefix="g1-live-") as directory:
         output = Path(directory) / "shelf.usda"
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        if os.environ.get("G1_LIVE_SMOKE_PORT"):
+            port = int(os.environ["G1_LIVE_SMOKE_PORT"])
+            camera_port = port + 1
+        else:
+            with socket.socket() as sock, socket.socket() as camera_sock:
+                sock.bind(("127.0.0.1", 0))
+                camera_sock.bind(("127.0.0.1", 0))
+                port, camera_port = sock.getsockname()[1], camera_sock.getsockname()[1]
         log = Path(directory) / "isaac.log"
         transport = UcxTransport(
-            port=port, num_joints=27, drain_camera=False, drain_imu=True,
+            port=port, camera_port=camera_port, num_joints=27, drain_camera=False, drain_imu=True,
             extra_camera_tags=tuple(CAMERA_TAGS.values()), connect_timeout_s=15, settle_s=0,
         )
         with log.open("w", encoding="utf-8") as stream:
             runtime = subprocess.Popen(
-                [str(LAUNCHER), "--build-and-play", "--out", str(output), "--port", str(port)],
+                [str(LAUNCHER), "--build-and-play", "--out", str(output),
+                 "--port", str(port), "--camera-port", str(camera_port)],
                 stdout=stream, stderr=subprocess.STDOUT,
             )
         try:
@@ -257,6 +307,13 @@ def test_live_isaac_build_and_stream(pytestconfig):
                 transport, physx_dof_names=spec["physx_dof_names"], producer_wall_time=True,
             )
             first = bridge.tick()["joint_state"].value
+            # Wrist frames before the arm moves: physics runs in Fabric (no USD write-back), and
+            # the wrist cameras must still follow their links.
+            before = {}
+            deadline = time.monotonic() + 480
+            while set(before) != set(CAMERAS[1:]) and time.monotonic() < deadline:
+                before.update({name: stream.value for name, stream in bridge.tick().items() if name in CAMERAS[1:]})
+                time.sleep(0.02)
             target = first.copy()
             target[13] -= 0.25
             target[23] = 0.75
@@ -287,6 +344,9 @@ def test_live_isaac_build_and_stream(pytestconfig):
             for name in CAMERAS:
                 assert streams[name].value.size == 640 * 480 * 3
                 assert np.ptp(streams[name].value) > 0
+            # Index 13 is the left shoulder pitch: the left wrist camera view must change.
+            moved = np.abs(streams["left_wrist_rgb"].value.astype(np.int16) - before["left_wrist_rgb"]).mean()
+            assert moved > 2.0, moved
         finally:
             transport.close()
             try:

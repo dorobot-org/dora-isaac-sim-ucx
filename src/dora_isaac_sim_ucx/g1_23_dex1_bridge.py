@@ -424,7 +424,7 @@ def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output)
             send_output(output, pa.array(sample.value), sample.metadata)
 
 
-def main(argv=None):
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("fake", "ucx"), default="fake")
     parser.add_argument("--joint-map", default=os.environ.get("G1_JOINT_MAP", DEFAULT_JOINT_MAP))
@@ -435,7 +435,29 @@ def main(argv=None):
     )
     parser.add_argument("--host", default=os.environ.get("ISAAC_UCX_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=os.environ.get("ISAAC_UCX_PORT", 50008))
+    parser.add_argument(
+        "--camera-port", type=int, default=os.environ.get("ISAAC_UCX_CAMERA_PORT"),
+        help="Isaac Sim's UCX listener for camera frames (default: --port + 1)",
+    )
     args = parser.parse_args(argv)
+    if args.camera_port is None:
+        args.camera_port = args.port + 1
+    if args.camera_port == args.port:
+        parser.error("--camera-port must differ from --port")
+    return args
+
+
+def ucx_transport(args, config):
+    """Joint state, clock, IMU and commands on ``--port``; camera frames on ``--camera-port``."""
+    return UcxTransport(
+        args.host, args.port, camera_port=args.camera_port, num_joints=len(config["ucx_joint_names"]),
+        drain_camera=False, drain_imu=True, extra_camera_tags=tuple(CAMERA_TAGS.values()),
+        settle_s=0,
+    )
+
+
+def main(argv=None):
+    args = parse_args(argv)
 
     import pyarrow as pa
     from dora import Node
@@ -445,11 +467,7 @@ def main(argv=None):
     if live:
         with args.scene_metadata.open(encoding="utf-8") as stream:
             scene = json.load(stream)
-        transport = UcxTransport(
-            args.host, args.port, num_joints=len(config["ucx_joint_names"]),
-            drain_camera=False, drain_imu=True, extra_camera_tags=tuple(CAMERA_TAGS.values()),
-            settle_s=0,
-        )
+        transport = ucx_transport(args, config)
         bridge = G1IsaacBridge(
             transport, joint_map=config, physx_dof_names=scene["physx_dof_names"],
             producer_wall_time=scene.get("timestamp_clock") == "utc",

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+import gc
 import importlib.util
 import os
 from pathlib import Path
 import sys
 import time
+import weakref
 
 import numpy as np
 import pyarrow as pa
@@ -404,6 +406,7 @@ class FakeEndpoint:
         self.payloads = {}  # tag -> [bytes, ...] delivered to the next receives, in order
         self.recv_tags = []
         self.send_tags = []
+        self.posted = []  # (weakref to the receive buffer, request) for receives still pending
 
     def raise_on_error(self):
         pass
@@ -412,7 +415,9 @@ class FakeEndpoint:
         self.recv_tags.append(tag.value)
         queue = self.payloads.get(tag.value)
         if not queue:
-            return FakeRequest(False)
+            request = FakeRequest(False)
+            self.posted.append((weakref.ref(array.obj), request))
+            return request
         data = queue.pop(0)
         buffer = array.obj
         if isinstance(buffer, np.ndarray):
@@ -451,12 +456,19 @@ class FakeUcx:
             def __init__(self, ctx, *flags):
                 self.progress = False
                 self.cancelled = False
+                self.endpoints = []
+                self.freed_while_posted = None  # receive buffers already freed when progress stopped
                 fake.workers.append(self)
 
             def start_progress_thread(self, polling):
                 self.progress = True
 
             def stop_progress_thread(self):
+                # Until here a real progress thread may still write into every posted receive buffer.
+                self.freed_while_posted = sum(
+                    ref() is None for endpoint in self.endpoints for ref, request in endpoint.posted
+                    if not request.completed
+                )
                 self.progress = False
 
             def cancel_inflight_requests(self):
@@ -467,6 +479,7 @@ class FakeUcx:
                     raise RuntimeError(f"connection refused on {port}")
                 endpoint = FakeEndpoint(self, port)
                 endpoint.payloads = fake.payloads.get(port, {})
+                self.endpoints.append(endpoint)
                 fake.endpoints[port] = endpoint
                 return endpoint
 
@@ -573,6 +586,26 @@ def test_without_camera_port_images_share_the_control_endpoint(bridge_module, mo
     assert set(bridge_module.CAMERA_TAGS.values()) <= set(fake.endpoints[50008].recv_tags)
 
 
+@pytest.mark.parametrize("camera_port", [50009, None], ids=["split", "shared"])
+def test_close_keeps_posted_buffers_alive_until_the_progress_threads_stop(
+    bridge_module, monkeypatch, camera_port,
+):
+    fake = FakeUcx()
+    fake.install(monkeypatch)
+    head, _ = _script_isaac(fake, bridge_module, 50008, camera_port or 50008)
+    transport = _live_transport(bridge_module, port=50008, camera_port=camera_port)
+    transport.start()
+    assert _wait_for(lambda: transport._latest_cameras.get(head) is not None)
+    posted = [ref for endpoint in fake.endpoints.values() for ref, request in endpoint.posted
+              if not request.completed]
+    assert len(posted) >= 3 + len(bridge_module.CAMERA_TAGS)  # JointState, Time, IMU and each camera
+    transport.close()
+    # Freed only after the workers stopped progressing (the shutdown SIGSEGV was a use-after-free).
+    assert [worker.freed_while_posted for worker in fake.workers] == [0] * len(fake.workers)
+    gc.collect()
+    assert all(ref() is None for ref in posted)
+
+
 def test_camera_endpoint_disconnect_is_a_fault(bridge_module, monkeypatch):
     fake = FakeUcx()
     fake.install(monkeypatch)
@@ -583,8 +616,12 @@ def test_camera_endpoint_disconnect_is_a_fault(bridge_module, monkeypatch):
         fake.endpoints[50009].alive = False
         assert _wait_for(lambda: transport.fault_reason() is not None)
         assert "camera" in transport.fault_reason()
+        # The pump has returned, but the workers still run: its buffers must still be held.
+        assert _wait_for(lambda: not transport._thread.is_alive())
+        assert transport._pump_refs is not None
     finally:
         transport.close()
+    assert transport._pump_refs is None
 
 
 def test_unreachable_camera_port_fails_start_and_closes_both(bridge_module, monkeypatch):

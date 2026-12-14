@@ -181,6 +181,8 @@ class UcxTransport:
         self._cam_worker = None
         self._cam_ep = None
         self._thread: Optional[threading.Thread] = None
+        # The pump's buffers and requests: released only after close() has stopped the workers.
+        self._pump_refs: Optional[list] = None
 
     @property
     def num_joints(self) -> int:
@@ -298,6 +300,12 @@ class UcxTransport:
         image_tensors = {}
         tensor_buffers = {}
         inflight_sends = []
+        # Receives and sends stay posted after this loop returns, and the progress threads write
+        # into their buffers until close() stops them. Keep everything alive until then: freeing it
+        # with this frame was a use-after-free (SIGSEGV when the bridge shut down).
+        self._pump_refs = [
+            js_buf, time_buf, odom_buf, imu_buf, image_buffers, tensor_buffers, inflight_sends, image_requests,
+        ]
 
         try:
             while not self._stop_evt.is_set():
@@ -310,7 +318,7 @@ class UcxTransport:
                     cam_ep.raise_on_error()
 
                 # Reap completed sends
-                inflight_sends = [(r, b) for (r, b) in inflight_sends if not r.completed]
+                inflight_sends[:] = [(r, b) for (r, b) in inflight_sends if not r.completed]
 
                 if js_req.completed:
                     js_req.check_error()
@@ -436,6 +444,10 @@ class UcxTransport:
                 with self._lock:
                     self._fault = f"{type(exc).__name__}: {exc}"
                 self._first_sample_evt.set()
+        finally:
+            refs = self._pump_refs
+            if refs is not None:  # None only if close() gave up waiting for this thread
+                refs.extend((js_req, time_req, odom_req, imu_req))
 
     def step_if_sync(self, dt_s: float) -> None:
         # Live Isaac Sim runs asynchronously on the GPU.
@@ -500,6 +512,7 @@ class UcxTransport:
                     pass
         self._cam_worker = self._worker = None
         self._ctx = None
+        self._pump_refs = None
 
 
 # ------------------------------------------------------------------ wire-faithful mock transport

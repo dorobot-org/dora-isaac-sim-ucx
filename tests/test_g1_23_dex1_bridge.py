@@ -229,3 +229,84 @@ def test_live_uses_measured_physx_order_when_ucx_omits_names(bridge_module):
     sim = bridge_module.G1IsaacBridge(backend, physx_dof_names=order, mono_ns=clock)
     unnamed = JointSample(np.arange(27), np.zeros(27), np.zeros(27), 10, clock(), ())
     np.testing.assert_array_equal(sim._ordered_position(unnamed), np.arange(27)[::-1])
+
+
+def test_release_clears_latch_and_holds_until_new_action(bridge_module):
+    clock = Clock()
+    sim = bridge_module.G1FakeSim(mono_ns=clock)
+    target = np.ones(25, dtype=np.float32)
+    sample(sim, clock, target)
+    assert sim.robot_status()["state"] == "RUNNING"
+    stale = clock.action_meta()
+    sim.estop("operator")
+    status = sim.robot_status()
+    assert (status["state"], status["estop_reason"]) == ("ESTOPPED", "operator")
+    clock.advance()
+    sim.release("r1")
+    status = sim.robot_status()
+    assert (status["state"], status["release_id"], status["estop_reason"]) == ("HOLDING", "r1", None)
+    held = sim.tick()["joint_state"].value
+    # An action buffered before the release must not resume motion.
+    assert not sim.action_joint(target, stale)
+    for _ in range(10):
+        clock.advance()
+        np.testing.assert_array_equal(sim.tick()["joint_state"].value, held)
+    assert sim.robot_status()["state"] == "HOLDING"
+    clock.advance()
+    assert sim.action_joint(target, clock.action_meta())
+    assert sim.robot_status()["state"] == "RUNNING"
+    clock.advance()
+    assert np.max(np.abs(sim.tick()["joint_state"].value - held)) > 0
+
+
+def test_release_without_latch_only_records_id(bridge_module):
+    clock = Clock()
+    sim = bridge_module.G1FakeSim(mono_ns=clock)
+    sample(sim, clock, np.ones(25, dtype=np.float32))
+    sim.release("r0")
+    status = sim.robot_status()
+    assert (status["state"], status["release_id"]) == ("RUNNING", "r0")
+    assert sample(sim, clock, np.ones(25, dtype=np.float32)) is not None
+
+
+def test_watchdog_timeout_reports_holding(bridge_module):
+    clock = Clock()
+    sim = bridge_module.G1FakeSim(mono_ns=clock)
+    sample(sim, clock, np.ones(25, dtype=np.float32))
+    assert sim.robot_status()["state"] == "RUNNING"
+    clock.advance(101)
+    sim.tick()
+    assert sim.robot_status()["state"] == "HOLDING"
+
+
+def test_fault_reports_fault(bridge_module):
+    clock = Clock()
+    sim = bridge_module.G1FakeSim(mono_ns=clock)
+    sim.transport.fault_reason = lambda: "ucx down"
+    status = sim.robot_status()
+    assert (status["state"], status["fault"]) == ("FAULT", "ucx down")
+    assert set(status) == {"state", "estop_reason", "release_id", "fault", "ts_ns"}
+    sim.estop()
+    assert sim.robot_status()["state"] == "ESTOPPED"
+
+
+def test_estop_reason_recorded(bridge_module):
+    sim = bridge_module.G1FakeSim(mono_ns=Clock())
+    assert sim.robot_status()["estop_reason"] is None
+    sim.estop()
+    assert sim.robot_status()["estop_reason"] == "estop"
+    sim.estop("later")
+    assert sim.robot_status()["estop_reason"] == "estop"
+    sim.release("r")
+    sim.estop("operator")
+    assert sim.robot_status()["estop_reason"] == "operator"
+
+
+def test_payload_json_field_tolerates_malformed(bridge_module):
+    import pyarrow as pa
+
+    field = bridge_module._payload_json_field
+    assert field(pa, pa.array(['{"reason": "x"}']), "reason", "estop") == "x"
+    assert field(pa, pa.array(list(b'{"id": "r2"}'), pa.uint8()), "id") == "r2"
+    for bad in (pa.array(["nope"]), pa.array([]), pa.array(["[1]"]), pa.array(['{"id": 3}'])):
+        assert field(pa, bad, "id", "d") == "d"

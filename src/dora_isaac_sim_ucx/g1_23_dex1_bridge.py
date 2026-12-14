@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -51,6 +52,8 @@ CAMERA_NAMES = ("head_rgb", "left_wrist_rgb", "right_wrist_rgb")
 CAMERA_TAGS = {name: fnv1a_32(f"isaac.Image.{name}") for name in CAMERA_NAMES}
 WATCHDOG_NS = 100_000_000
 MAX_DELTA = 0.08
+STATUS_PERIOD_NS = 200_000_000
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,11 @@ class G1IsaacBridge:
         self._last_action_ns = None
         self._last_event_ns = None
         self._estopped = False
+        self._estop_reason = None
+        self._release_id = None
+        # Actions stamped at or before this were captured before the last release.
+        self._release_floor_ns = None
+        self._utc_ns = utc_ns
         self._seen: dict[str, int] = {}
 
     def _ordered_position(self, sample: JointSample) -> np.ndarray:
@@ -142,11 +150,44 @@ class G1IsaacBridge:
         if sample is not None:
             self._hold_position(sample, preserve_preload=preserve_preload)
 
-    def estop(self) -> None:
-        """Latch a position brake until the bridge is restarted."""
+    def estop(self, reason: str = "estop") -> None:
+        """Latch a position brake until `release`.
+
+        A repeated estop while latched changes nothing: the first reason is kept.
+        """
         if not self._estopped:
             self._estopped = True
+            self._estop_reason = reason
             self._hold(preserve_preload=False)
+
+    def release(self, release_id: str) -> None:
+        """Clear the latch and hold. Motion resumes only on an action captured after this call.
+
+        Without a latch this only records the id.
+        """
+        self._release_id = release_id
+        if not self._estopped:
+            return
+        self._estopped = False
+        self._estop_reason = None
+        # Drop actions buffered before the release (strictly later stamps only).
+        self._release_floor_ns = self._clock()
+        self._hold(preserve_preload=False)
+
+    def robot_status(self) -> dict:
+        fault = self.transport.fault_reason() or None
+        if self._estopped:
+            state = "ESTOPPED"
+        elif fault:
+            state = "FAULT"
+        elif self._target is not None:
+            state = "RUNNING"
+        else:
+            state = "HOLDING"
+        return {
+            "state": state, "estop_reason": self._estop_reason, "release_id": self._release_id,
+            "fault": fault, "ts_ns": self._utc_ns(),
+        }
 
     def xr_gesture(self, value) -> bool:
         """Latch the brake on the frozen XR stop gesture."""
@@ -171,6 +212,8 @@ class G1IsaacBridge:
                 self._hold()
             return False
         if self._last_event_ns is not None and stamp <= self._last_event_ns:
+            return False
+        if self._release_floor_ns is not None and stamp <= self._release_floor_ns:
             return False
         self._last_event_ns = stamp
         try:
@@ -330,6 +373,19 @@ class G1FakeSim(G1IsaacBridge):
         )
 
 
+def _payload_json_field(pa, value, key, default=None):
+    """Read `key` from a JSON payload carried as a string or uint8 Arrow array."""
+    try:
+        if pa.types.is_uint8(value.type):
+            raw = value.to_numpy(zero_copy_only=False).tobytes()
+        else:
+            raw = value[0].as_py()
+        field = json.loads(raw).get(key)
+    except (TypeError, ValueError, IndexError, AttributeError):
+        return default
+    return field if isinstance(field, str) and field else default
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("fake", "ucx"), default="fake")
@@ -363,6 +419,17 @@ def main(argv=None):
     else:
         bridge = G1FakeSim(joint_map=config)
     node = Node()
+    last_status = None
+    last_status_ns = 0
+
+    def send_status(status, force=False):
+        nonlocal last_status, last_status_ns
+        now = time.monotonic_ns()
+        key = {k: v for k, v in status.items() if k != "ts_ns"}
+        if force or key != last_status or now - last_status_ns >= STATUS_PERIOD_NS:
+            node.send_output("robot_status", pa.array([json.dumps(status)]))
+            last_status, last_status_ns = key, now
+
     try:
         if live:
             transport.start()
@@ -373,7 +440,13 @@ def main(argv=None):
                 continue
             port = event["id"]
             if port == "estop":
-                bridge.estop()
+                bridge.estop(_payload_json_field(pa, event["value"], "reason", "estop"))
+            elif port == "release":
+                release_id = _payload_json_field(pa, event["value"], "id")
+                if release_id is None:
+                    log.warning("Ignoring malformed release payload: no string 'id'")
+                else:
+                    bridge.release(release_id)
             elif port == "xr_gesture":
                 value = event["value"]
                 if pa.types.is_uint8(value.type):
@@ -383,7 +456,13 @@ def main(argv=None):
             elif port == "action_joint":
                 bridge.action_joint(event["value"], event["metadata"])
             elif port == "tick":
-                for name, sample in bridge.tick().items():
+                try:
+                    outputs = bridge.tick()
+                except ConnectionError as exc:
+                    send_status({**bridge.robot_status(), "state": "FAULT", "fault": str(exc)}, force=True)
+                    raise
+                send_status(bridge.robot_status())
+                for name, sample in outputs.items():
                     output = f"image_{name}" if name in CAMERA_NAMES else name
                     node.send_output(output, pa.array(sample.value), metadata=sample.metadata)
     finally:

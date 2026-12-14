@@ -65,17 +65,18 @@ def test_dora_recording_flow_wires_frozen_ports():
     assert FLOW.is_file()
     nodes = {node["id"]: node for node in yaml.safe_load(FLOW.read_text())["nodes"]}
     bridge = nodes["isaac_g1"]
-    xr = nodes["vr_teleop"]
-    recorder = nodes["record"]
-    assert set(bridge["outputs"]) == {"joint_state", "imu_state", *(f"image_{name}" for name in CAMERAS)}
-    assert bridge["inputs"]["action_joint"] == "vr_teleop/action_joint"
-    assert bridge["inputs"]["xr_gesture"] == "vr_teleop/xr_gesture"
+    xr = nodes["xr_teleop"]
+    recorder = nodes["recorder"]
+    streams = {"joint_state", "imu_state", *(f"image_{name}" for name in CAMERAS)}
+    assert set(bridge["outputs"]) == {*streams, "robot_status"}
+    assert bridge["inputs"]["action_joint"] == "robot_gate/action_joint"
+    assert bridge["inputs"]["xr_gesture"] == "xr_teleop/xr_gesture"
     assert "--source mock" in xr["args"]
-    for name in bridge["outputs"]:
-        assert recorder["inputs"][name] == f"isaac_g1/{name}"
+    for name in streams:
+        assert recorder["inputs"][name.removeprefix("image_")] == f"isaac_g1/{name}"
     for name in ("action_joint", "xr_pose_keypoints", "xr_gesture", "tracking_status"):
         assert name in xr["outputs"]
-        assert recorder["inputs"][name] == f"vr_teleop/{name}"
+        assert recorder["inputs"][name] == f"xr_teleop/{name}"
 
 
 def test_launcher_is_executable_and_supports_dry_run():

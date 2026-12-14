@@ -36,11 +36,14 @@ checkout when using the container.
 
 ## Record a pick and handover
 
-Install the XR teleoperation node and the `dorobot` pipeline in the environment
-that runs the dataflow. The example expects `vr_teleop_node` on `PATH` and
-imports `dorobot.pipeline.record_node`. If the XR worker is installed as a
-Python module, set its node's `path` to `python` and prefix its `args` with
-`-m` and the module name.
+Install `dorobot` (with its `gate` and `telemetry` extras) and `arp-sdk` in the
+environment that runs the dataflow. The flow runs `dorobot.teleop.xr`
+(`xr_teleop`), `dorobot.nodes.robot_gate`, arp-sdk's `zenoh_bridge_node` and the
+dorobot recorder. `robot_gate` forwards XR actions to the bridge only after a
+controller (Studio, or dorobot's `tools/collection/s0_smoke.py`) has claimed the
+lease on its WebSocket (port 9010) and sent `robot.teleop.enable`. It reads its
+Bearer token from `~/.dorobot/robot_gate.token` or `ROBOT_GATE_TOKEN`. To run
+the same flow without Isaac Sim, use `examples/dataflow-g1-23-dex1-fake-record.yml`.
 
 Start the simulator in one terminal. For a manual pick, use
 `tools/run_g1_shelf_sim.sh --gui` and select the head or wrist camera in the
@@ -53,6 +56,7 @@ second terminal. Use the local Dora coordinator to check the camera rates.
 ```bash
 export PATH="$PWD/.venv/bin:$PATH"
 unset PYTHONPATH
+dorobot zenoh-router --listen tcp/127.0.0.1:7447 &
 dora up
 dora start --detach --debug --name g1-shelf examples/dataflow-g1-23-dex1-isaac-record.yml
 dora topic hz --duration 5 --dataflow g1-shelf \
@@ -117,8 +121,8 @@ Review the episode in the recorder's LeRobot v3.0 output. Check
 present, and the marked steps cover the episode. To exercise tracking loss
 without a headset, use the headless bridge tests. The bridge holds the measured
 arm pose on invalid or expired input and keeps drive pressure on an obstructed
-gripper. The XR `BOTH_PALMS_STOP` gesture latches the brake. Restart the flow
-to clear it. Use `dora stop g1-shelf` to stop the flow after recording.
+gripper. The XR `BOTH_PALMS_STOP` gesture latches the brake in the bridge and
+in `robot_gate`. Clear it with a `rearm` on the gate's WebSocket (Studio's reset). Use `dora stop g1-shelf` to stop the flow after recording.
 
 ## Stream contract
 

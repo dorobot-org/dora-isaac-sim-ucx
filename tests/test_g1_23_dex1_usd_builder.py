@@ -309,6 +309,64 @@ def test_builder_rejects_camera_port_equal_to_control_port(builder, no_port_env,
     assert "--camera-port" in capsys.readouterr().err
 
 
+def wrist_follow_metrics(grip_open, grip_closed, arm_moved, *, changed=40, dark=60):
+    """Compare three frames of one wrist camera; returns (finger pixels, fingers kept, rest changed).
+
+    grip_open -> grip_closed: arm still, gripper closing. Pixels that turn dark are its fingers.
+    grip_closed -> arm_moved: gripper still, arm moving. A camera that follows its link keeps the
+    fingers on the same pixels while the rest of the view changes; a camera stuck at its initial
+    pose sees the fingers move away; a frozen image changes nowhere.
+    """
+    grip_open, grip_closed, arm_moved = (
+        np.asarray(frame, dtype=np.int16).reshape(480, 640, 3) for frame in (grip_open, grip_closed, arm_moved)
+    )
+    fingers = (np.abs(grip_closed - grip_open).max(axis=2) > changed) & (grip_closed.mean(axis=2) < dark)
+    moved = np.abs(arm_moved - grip_closed).max(axis=2) > changed
+    kept = float(1 - moved[fingers].mean()) if fingers.any() else 0.0
+    return int(fingers.sum()), kept, float(moved[~fingers].mean())
+
+
+def assert_wrist_follows(grip_open, grip_closed, arm_moved):
+    fingers, kept, rest = wrist_follow_metrics(grip_open, grip_closed, arm_moved)
+    assert fingers >= 200, f"gripper fingers not found in the wrist view ({fingers} px)"
+    assert kept >= 0.8, f"fingers moved in the wrist view: camera does not follow its link (kept {kept:.3f})"
+    assert rest >= 0.02, f"wrist view did not change while the arm moved (changed {rest:.3f})"
+
+
+def _wrist_frame(shift=0, fingers=((240, 300), (520, 580))):
+    """Synthetic wrist view: textured scene (shifted as the camera turns) and two dark fingertips."""
+    y, x = np.mgrid[0:480, 0:640]
+    scene = (110 + 70 * np.sin((x + shift) / 9.0) * np.cos(y / 13.0)).astype(np.uint8)
+    frame = np.repeat(scene[..., None], 3, axis=2)
+    for left, right in fingers:
+        frame[420:, left:right] = 12
+    return frame.reshape(-1)
+
+
+def test_wrist_check_passes_when_the_camera_follows_its_link():
+    grip_open, grip_closed = _wrist_frame(), _wrist_frame(fingers=((280, 340), (480, 540)))
+    arm_moved = _wrist_frame(shift=40, fingers=((280, 340), (480, 540)))
+    fingers, kept, rest = wrist_follow_metrics(grip_open, grip_closed, arm_moved)
+    assert fingers >= 200 and kept > 0.95 and rest > 0.3
+    assert_wrist_follows(grip_open, grip_closed, arm_moved)
+
+
+def test_wrist_check_fails_for_a_camera_stuck_at_its_initial_pose():
+    grip_open, grip_closed = _wrist_frame(), _wrist_frame(fingers=((280, 340), (480, 540)))
+    # The scene stays put and the raised hand carries the fingers out of the view.
+    arm_moved = _wrist_frame(fingers=())
+    with pytest.raises(AssertionError, match="does not follow its link"):
+        assert_wrist_follows(grip_open, grip_closed, arm_moved)
+
+
+def test_wrist_check_fails_for_a_frozen_image_or_unseen_fingers():
+    grip_open, grip_closed = _wrist_frame(), _wrist_frame(fingers=((280, 340), (480, 540)))
+    with pytest.raises(AssertionError, match="did not change"):
+        assert_wrist_follows(grip_open, grip_closed, grip_closed)
+    with pytest.raises(AssertionError, match="fingers not found"):
+        assert_wrist_follows(grip_open, grip_open, _wrist_frame(shift=40))
+
+
 @pytest.mark.skipif(
     os.environ.get("G1_RUN_LIVE_SMOKE") != "1",
     reason="set G1_RUN_LIVE_SMOKE=1 to exercise the local RTX Isaac Sim runtime",
@@ -356,35 +414,58 @@ def test_live_isaac_build_and_stream(pytestconfig):
                 transport, physx_dof_names=spec["physx_dof_names"], producer_wall_time=True,
             )
             first = bridge.tick()["joint_state"].value
-            # Wrist frames before the arm moves: physics runs in Fabric (no USD write-back), and
-            # the wrist cameras must still follow their links. The first path-traced frames are
-            # noisy, so the reference is taken after about 1 s of frames.
-            before, seen = {}, dict.fromkeys(CAMERAS[1:], 0)
-            deadline = time.monotonic() + 480
-            while min(seen.values()) < 30 and time.monotonic() < deadline:
-                for name, stream in bridge.tick().items():
-                    if name in seen:
-                        before[name] = stream.value
-                        seen[name] += 1
-                time.sleep(0.02)
+            streams, history = {}, []
+
+            def drive(target, until=lambda: True, frames=0, timeout_s=60.0):
+                """Command target every tick until until() holds and each camera sent `frames` more frames."""
+                counted = None
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    bridge.action_joint(target, {
+                        "source_id": "live-smoke", "tracking_state": "OK", "calibration_id": "test",
+                        "capture_monotonic_ns": time.monotonic_ns(), "capture_utc_ns": time.time_ns(),
+                    })
+                    new = bridge.tick()
+                    streams.update(new)
+                    if "joint_state" in new:
+                        history.append((time.monotonic(), new["joint_state"].value))
+                    if counted is None and "joint_state" in streams and until():
+                        counted = dict.fromkeys(CAMERAS, 0)
+                    if counted is not None:
+                        for name in CAMERAS:
+                            counted[name] += name in new
+                        if min(counted.values()) >= frames:
+                            return
+                    time.sleep(0.02)
+                pytest.fail(
+                    f"no progress in {timeout_s:.0f} s (condition met: {counted is not None}, new frames: {counted})\n"
+                    + log.read_text(errors="replace")[-3000:]
+                )
+
+            def joint(index):
+                return streams["joint_state"].value[index]
+
+            def settled(index, window_s=0.3, tolerance=0.003):
+                now = time.monotonic()
+                recent = [value[index] for stamp, value in history if now - stamp <= window_s]
+                return history[0][0] < now - window_s and len(recent) >= 5 and np.ptp(recent) < tolerance
+
+            # 1. Hold still until each camera sent about 1 s of frames: the first path-traced frames
+            #    are noisy, and on a cold RTX cache the first frame can take minutes.
+            drive(first, frames=30, timeout_s=480)
+            grip_open = streams["left_wrist_rgb"].value
+            # 2. Arm still, close the left gripper (index 23) until it stops: its fingers turn up as
+            #    the pixels that turn dark.
             target = first.copy()
-            target[13] -= 0.25
             target[23] = 0.75
-            streams = {}
-            # Give the first RTX render time to compile shaders on a cold cache.
-            deadline = time.monotonic() + 480
-            while time.monotonic() < deadline:
-                bridge.action_joint(target, {
-                    "source_id": "live-smoke", "tracking_state": "OK", "calibration_id": "test",
-                    "capture_monotonic_ns": time.monotonic_ns(), "capture_utc_ns": time.time_ns(),
-                })
-                streams.update(bridge.tick())
-                state = streams.get("joint_state")
-                if (set(streams) == {"joint_state", "imu_state", *CAMERAS} and state is not None
-                        and state.value[13] < first[13] - 0.07 and state.value[23] > first[23] + 0.1
-                        and all(np.ptp(streams[name].value) > 0 for name in CAMERAS)):
-                    break
-                time.sleep(0.02)
+            drive(target, until=lambda: joint(23) > first[23] + 0.1 and settled(23), frames=10)
+            grip_closed = streams["left_wrist_rgb"].value
+            # 3. Gripper still, raise the left arm (shoulder pitch, index 13). Physics runs in Fabric
+            #    (no USD write-back): the wrist camera must still follow its link.
+            target[13] -= 0.25
+            drive(target, until=lambda: joint(13) < first[13] - 0.1, frames=5)
+            arm_moved = streams["left_wrist_rgb"].value
+
             assert set(streams) == {"joint_state", "imu_state", *CAMERAS}, log.read_text(errors="replace")[-6000:]
             last = streams["joint_state"].value
             assert last[13] < first[13] - 0.07
@@ -397,12 +478,7 @@ def test_live_isaac_build_and_stream(pytestconfig):
             for name in CAMERAS:
                 assert streams[name].value.size == 640 * 480 * 3
                 assert np.ptp(streams[name].value) > 0
-            # Only the left arm and gripper moved (indices 13 and 23): the left wrist view must
-            # change clearly more than the right wrist view, which only shows render noise.
-            moved = {
-                name: np.abs(streams[name].value.astype(np.int16) - before[name]).mean() for name in CAMERAS[1:]
-            }
-            assert moved["left_wrist_rgb"] > max(2.0, 2 * moved["right_wrist_rgb"]), moved
+            assert_wrist_follows(grip_open, grip_closed, arm_moved)
         finally:
             transport.close()
             try:

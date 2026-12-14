@@ -9,6 +9,7 @@ import yaml
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 ISAAC = EXAMPLES / "dataflow-g1-23-dex1-isaac-record.yml"
 FAKE = EXAMPLES / "dataflow-g1-23-dex1-fake-record.yml"
+TELEVUER = EXAMPLES / "dataflow-g1-23-dex1-isaac-televuer-record.yml"
 NODE_IDS = {"xr_teleop", "robot_gate", "zenoh_bridge", "isaac_g1", "recorder"}
 GATE_OUTPUTS = {
     "action_joint", "estop", "release", "cmd_response", "capabilities", "state", "safety_event",
@@ -83,3 +84,33 @@ def test_record_dataflows_differ_only_in_the_isaac_backend():
     isaac["isaac_g1"].pop("args")
     fake["isaac_g1"].pop("args")
     assert isaac == fake
+
+
+def _xr_args(path):
+    return _nodes(path)["xr_teleop"]["args"].split()
+
+
+def _strip_xr_source(path):
+    """The whole dataflow with `--source <x>` and `--scenario <x>` removed from xr_teleop's args."""
+    df = yaml.safe_load(path.read_text())
+    for node in df["nodes"]:
+        if node["id"] == "xr_teleop":
+            args, kept = node["args"].split(), []
+            skip = False
+            for arg in args:
+                if skip:
+                    skip = False
+                elif arg in ("--source", "--scenario"):
+                    skip = True
+                else:
+                    kept.append(arg)
+            node["args"] = " ".join(kept)
+    return df
+
+
+def test_televuer_record_differs_from_isaac_record_only_in_xr_source():
+    real = _xr_args(TELEVUER)
+    assert real.count("--source") == 1
+    assert real[real.index("--source") + 1] == "televuer"
+    assert "--scenario" not in real
+    assert _strip_xr_source(TELEVUER) == _strip_xr_source(ISAAC)

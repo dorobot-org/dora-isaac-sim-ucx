@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 import traceback
 
 import yaml
@@ -21,8 +22,15 @@ DEFAULT_OUT = ROOT / "scenes" / "generated" / "g1_shelf.usda"
 JOINT_MAP = ROOT / "scenes" / "g1_23_dex1_joint_map.yaml"
 ROBOT = "/World/G1"
 GRAPH = f"{ROBOT}/ActionGraph"
+PHYSICS_SCENE = "/World/Physics"
 PHYSICS_HZ = 120
 RENDER_HZ = 30
+# Each frame runs this many physics steps, then one app update (graph tick, control exchange, render).
+STEPS_PER_FRAME = PHYSICS_HZ // RENDER_HZ
+UCX_NODES = "isaacsim.ucx.nodes."
+CAMERA_HELPER = f"{UCX_NODES}UCXCameraHelper"
+# Seconds to wait for the bridge's camera endpoint once its control endpoint has connected.
+CAMERA_CONNECT_TIMEOUT_S = 30
 
 
 def scene_spec(urdf: Path | None) -> dict:
@@ -334,7 +342,14 @@ def author_sensors(stage, spec):
     return camera_paths, imu_path
 
 
-def author_ucx_graph(art_root, camera_paths, imu_path, spec, port):
+def ucx_port_for(node_type, port, camera_port):
+    """Camera frames get their own UCX listener so they never queue ahead of the control traffic."""
+    if node_type == CAMERA_HELPER:
+        return camera_port
+    return port if node_type.startswith(UCX_NODES) else None
+
+
+def author_ucx_graph(art_root, camera_paths, imu_path, spec, port, camera_port):
     import omni.graph.core as og
     from pxr import Sdf
 
@@ -387,7 +402,7 @@ def author_ucx_graph(art_root, camera_paths, imu_path, spec, port):
             (f"{render}.inputs:width", spec["cameras"][name]["width"]),
             (f"{render}.inputs:height", spec["cameras"][name]["height"]),
             (f"{render}.inputs:enabled", True),
-            (f"{camera}.inputs:port", port),
+            (f"{camera}.inputs:port", camera_port),
             (f"{camera}.inputs:tag", spec["ucx_tags"][name]),
             (f"{camera}.inputs:sendCudaBuffer", True),
             (f"{camera}.inputs:useSystemTime", True),
@@ -407,7 +422,7 @@ def author_ucx_graph(art_root, camera_paths, imu_path, spec, port):
     return graph
 
 
-def build(out, urdf, port, spec):
+def build(out, urdf, port, camera_port, spec):
     import omni.usd
     from isaacsim.core.experimental.utils import app as app_utils
     from isaacsim.core.prims import SingleArticulation
@@ -421,10 +436,10 @@ def build(out, urdf, port, spec):
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())
-    physics_scene = UsdPhysics.Scene.Define(stage, "/World/Physics")
+    physics_scene = UsdPhysics.Scene.Define(stage, PHYSICS_SCENE)
     physics_scene.CreateGravityDirectionAttr(Gf.Vec3f(0, 0, -1))
     physics_scene.CreateGravityMagnitudeAttr(9.81)
-    PhysxSchema.PhysxSceneAPI.Apply(physics_scene.GetPrim()).CreateTimeStepsPerSecondAttr(PHYSICS_HZ)
+    author_physics_scene(PhysxSchema.PhysxSceneAPI.Apply(physics_scene.GetPrim()))
     material = friction_material(stage, "/World/GripMaterial", 1.1)
     author_store(stage, spec, material)
     # Set the stage identifier before resolving a referenced URDF asset.
@@ -432,11 +447,13 @@ def build(out, urdf, port, spec):
     stage = context.get_stage()
     art_root = import_robot(stage, urdf, out) if urdf else author_procedural_robot(stage, spec, material)
     cameras, imu = author_sensors(stage, spec)
-    graph = author_ucx_graph(art_root, cameras, imu, spec, port)
+    graph = author_ucx_graph(art_root, cameras, imu, spec, port, camera_port)
     stage.GetRootLayer().Save()
 
     # The native UCX state publisher omits DOF names. Record the exact order once
     # from PhysX and pass it to the bridge on startup.
+    # The scene is authored CPU-only. Fabric stays off here: enabling it before play() reopens the
+    # stage left the renderer without body poses (the wrist cameras stopped following the arms).
     graph.set_disabled(True)
     app_utils.play()
     SimulationManager.step(steps=1)
@@ -452,7 +469,88 @@ def build(out, urdf, port, spec):
     print(f"Built {out} with {len(dof_names)} PhysX DOFs and three UCX cameras.", flush=True)
 
 
-def play(app, out, port, max_frames):
+def author_physics_scene(scene_api):
+    """120 Hz PhysX with CPU dynamics and broadphase, authored on the scene prim itself.
+
+    SimulationManager.set_device("cpu") only edits the physics scenes it is tracking. Authoring the
+    scene makes every play of the stage CPU-only, including the play that follows build() in the
+    same process (--build-and-play, the launcher default) and scenes built before this setting.
+    """
+    scene_api.CreateTimeStepsPerSecondAttr(PHYSICS_HZ)
+    scene_api.CreateEnableGPUDynamicsAttr(False)
+    scene_api.CreateBroadphaseTypeAttr("MBP")
+
+
+def physics_summary(simulation_manager, scene_prim, setting):
+    """One line with the physics device, Fabric state and scene settings the frame loop runs with."""
+
+    def attr(name):
+        attribute = scene_prim.GetAttribute(name)
+        return attribute.Get() if attribute else None
+
+    return (
+        f"G1 physics: device={simulation_manager.get_device()} fabric={simulation_manager.is_fabric_enabled()} "
+        f"gpu_dynamics={attr('physxScene:enableGPUDynamics')} broadphase={attr('physxScene:broadphaseType')} "
+        f"update_to_usd={setting('/physics/updateToUsd')} suppress_readback={setting('/physics/suppressReadback')} "
+        f"dt=1/{round(1 / simulation_manager.get_physics_dt())}"
+    )
+
+
+def configure_physics(simulation_manager):
+    """Run PhysX on the CPU and keep results in Fabric, without USD write-back.
+
+    A ~30-body scene does not need GPU dynamics. Left at the schema defaults, every step pays a GPU
+    sync and readback plus USD write-back (about 35 ms per frame), so the sim ran at 0.44x real time.
+    The cameras still follow the arm: the RTX renderer reads link poses from Fabric.
+    """
+    simulation_manager.set_physics_dt(1 / PHYSICS_HZ)
+    simulation_manager.set_device("cpu")
+    simulation_manager.enable_fabric(True)
+
+
+class WallClockPacer:
+    """Holds a loop to one iteration per ``period_s`` of wall time.
+
+    A late iteration is made up by the following ones as long as the loop is at most one period
+    behind. After a longer stall the backlog is dropped instead of running frames back to back.
+    """
+
+    def __init__(self, period_s, *, clock=time.perf_counter, sleep=time.sleep):
+        self.period_s = float(period_s)
+        self._clock = clock
+        self._sleep = sleep
+        self._deadline = None
+
+    def start(self):
+        self._deadline = self._clock() + self.period_s
+
+    def wait(self):
+        now = self._clock()
+        if self._deadline is None:
+            self._deadline = now
+        if self._deadline > now:
+            self._sleep(self._deadline - now)
+        elif now - self._deadline > self.period_s:
+            self._deadline = now
+        self._deadline += self.period_s
+
+
+def run_frames(is_running, step, render, pacer, max_frames=0):
+    """Advance the sim one frame (STEPS_PER_FRAME physics steps, one render) per pacer period."""
+    frames = 0
+    pacer.start()
+    while is_running():
+        step(STEPS_PER_FRAME)
+        render()
+        frames += 1
+        if max_frames and frames >= max_frames:
+            break
+        pacer.wait()
+    return frames
+
+
+def play(app, out, port, camera_port, max_frames, headless):
+    import carb
     import omni.graph.core as og
     import omni.usd
     from isaacsim.core.experimental.utils import app as app_utils
@@ -460,52 +558,89 @@ def play(app, out, port, max_frames):
     from isaacsim.core.simulation_manager import SimulationManager
     from isaacsim.core.utils.stage import is_stage_loading, open_stage
     from isaacsim.ucx.core import add_listener, remove_listener
+    from pxr import PhysxSchema
 
     if not open_stage(str(out)):
         raise RuntimeError(f"Could not open {out}")
     while is_stage_loading():
         app.update()
     stage = omni.usd.get_context().get_stage()
+    # In memory only (play never saves): also covers scenes built before CPU physics was authored.
+    author_physics_scene(PhysxSchema.PhysxSceneAPI.Apply(stage.GetPrimAtPath(PHYSICS_SCENE)))
     for prim in stage.Traverse():
-        if (prim.GetAttribute("node:type").Get() or "").startswith("isaacsim.ucx.nodes."):
-            prim.GetAttribute("inputs:port").Set(port)
+        node_port = ucx_port_for(prim.GetAttribute("node:type").Get() or "", port, camera_port)
+        if node_port is not None:
+            prim.GetAttribute("inputs:port").Set(node_port)
     graph = og.get_graph_by_path(GRAPH)
     graph.set_disabled(True)
-    SimulationManager.set_physics_dt(1 / PHYSICS_HZ)
+    if headless:
+        # Nothing reads the headless 1280x720 viewport; rendering it costs a few ms per frame.
+        from omni.kit.viewport.utility import get_active_viewport
+
+        viewport = get_active_viewport()
+        if viewport is not None:
+            viewport.updates_enabled = False
+    configure_physics(SimulationManager)
     app_utils.play()
     SimulationManager.step(steps=1)
     RenderingManager.render()
     app_utils.pause()
 
     listener = add_listener(port)
+    camera_listener = None
     try:
-        print(f"G1 shelf ready on UCX port {listener.get_port()}. Waiting for the Dora bridge.", flush=True)
+        camera_listener = add_listener(camera_port)
+        print(
+            f"G1 shelf ready on UCX port {listener.get_port()} (cameras on {camera_listener.get_port()}). "
+            "Waiting for the Dora bridge.", flush=True,
+        )
         while app.is_running() and not listener.wait_for_connection(timeout_ms=100):
             app.update()
         if not listener.is_connected():
             return
+        deadline = time.monotonic() + CAMERA_CONNECT_TIMEOUT_S
+        while app.is_running() and not camera_listener.wait_for_connection(timeout_ms=100):
+            app.update()
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"The Dora bridge connected on UCX port {port} but not on the camera port {camera_port}; "
+                    "give both processes the same --camera-port / ISAAC_UCX_CAMERA_PORT."
+                )
+        if not camera_listener.is_connected():
+            return
         graph.set_disabled(False)
         app_utils.play()
-        frames = 0
-        while app.is_running() and listener.is_connected():
-            SimulationManager.step(steps=PHYSICS_HZ // RENDER_HZ)
-            RenderingManager.render()
-            frames += 1
-            if max_frames and frames >= max_frames:
-                break
+        print(physics_summary(
+            SimulationManager, stage.GetPrimAtPath(PHYSICS_SCENE), carb.settings.get_settings().get,
+        ), flush=True)
+        # Real time: one frame (1 / RENDER_HZ of sim time) per 1 / RENDER_HZ of wall time.
+        run_frames(
+            lambda: app.is_running() and listener.is_connected(),
+            lambda steps: SimulationManager.step(steps=steps),
+            RenderingManager.render,
+            WallClockPacer(1 / RENDER_HZ),
+            max_frames,
+        )
     finally:
         graph.set_disabled(True)
         listener.stop_progress_thread()
         listener.shutdown()
         remove_listener(port)
+        if camera_listener is not None:
+            camera_listener.shutdown()
+            remove_listener(camera_port)
         app_utils.stop()
 
 
-def main(argv=None):
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--urdf", type=Path, default=os.environ.get("G1_URDF"))
     parser.add_argument("--port", type=int, default=os.environ.get("ISAAC_UCX_PORT", 50008))
+    parser.add_argument(
+        "--camera-port", type=int, default=os.environ.get("ISAAC_UCX_CAMERA_PORT"),
+        help="UCX listener for the camera frames (default: --port + 1)",
+    )
     parser.add_argument("--frames", type=int, default=0, help="Stop after this many rendered frames")
     parser.add_argument("--gui", action="store_true", help="Open the Isaac Sim viewport")
     mode = parser.add_mutually_exclusive_group()
@@ -514,10 +649,19 @@ def main(argv=None):
     mode.add_argument("--play", action="store_true", help="Play an already built scene")
     mode.add_argument("--build-and-play", action="store_true")
     args = parser.parse_args(argv)
+    if args.urdf is not None and not args.urdf.is_file():
+        parser.error(f"URDF file does not exist: {args.urdf}")
+    if args.camera_port is None:
+        args.camera_port = args.port + 1
+    if args.camera_port == args.port:
+        parser.error("--camera-port must differ from --port")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     local_urdf = ROOT / "scenes" / "assets" / "g1_23_dex1.urdf"
     urdf = args.urdf or (local_urdf if local_urdf.is_file() else None)
-    if urdf is not None and not urdf.is_file():
-        parser.error(f"URDF file does not exist: {urdf}")
     spec = scene_spec(urdf)
     if args.dry_run:
         print(json.dumps(spec, indent=2))
@@ -534,9 +678,9 @@ def main(argv=None):
     try:
         out = args.out.resolve()
         if not args.play:
-            build(out, urdf.resolve() if urdf else None, args.port, spec)
+            build(out, urdf.resolve() if urdf else None, args.port, args.camera_port, spec)
         if args.play or args.build_and_play:
-            play(app, out, args.port, args.frames)
+            play(app, out, args.port, args.camera_port, args.frames, headless=not args.gui)
     except Exception:
         traceback.print_exc()
         app.close(exit_code=1)

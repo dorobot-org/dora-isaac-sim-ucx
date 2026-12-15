@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+# S2 use: an operator in a Quest 3 teleoperates the Isaac Sim G1 through TeleVuer hand tracking.
+# This is dataflow-g1-23-dex1-isaac-record.yml with xr_teleop reading `--source televuer`
+# instead of `--source mock`; nothing else differs (tests/test_g1_record_dataflow.py checks that).
+#
+# Quest: open https://<host-ip>:8012/?ws=wss://<host-ip>:8012 in the headset browser (vuer's
+# default port 8012) and accept the certificate once. Without `?ws=` the page loads but never opens
+# its websocket. Host setup and operator steps: dorobot docs/collection/s2-isaac-quest.md.
+# Certificate: televuer takes its constructor arguments first (dorobot passes none), then env
+# XR_TELEOP_CERT + XR_TELEOP_KEY, then ~/.config/xr_teleoperate/{cert,key}.pem, then a bundled cert
+# with the wrong SAN. This file sets no TLS env; the S2 cert (~/.config/dorobot/televuer/
+# {cert,key}.pem, SAN with the host's LAN IP and hostname) is found through symlinks
+# ~/.config/xr_teleoperate/{cert,key}.pem pointing at it.
+# Exporting XR_TELEOP_CERT/XR_TELEOP_KEY before `dora run` takes precedence over the symlinks.
+# Operator view: Quest pass-through, looking at the Isaac viewport on the monitor (head_rgb is
+# not sent into the headset).
+#
+# G1-23 + Dex1-1 record dataflow (Isaac Sim over UCX).
+#
+# xr_teleop -> robot_gate -> isaac_g1; the gate also serves Studio's robot-exec/1 WebSocket
+# (port 9010) and, through zenoh_bridge, the ARP vendor verbs on robot/g1-shelf-sim/*. The
+# dorobot recorder records episodes on dorobot/g1-shelf-sim/recorder/cmd. Start a Zenoh router
+# first: `dorobot zenoh-router --listen tcp/127.0.0.1:7447`.
+# dataflow-g1-23-dex1-fake-record.yml is this file with `--backend fake` (no Isaac Sim needed).
+# isaac_g1 connects to two UCX listeners of tools/run_g1_shelf_sim.sh: ISAAC_UCX_PORT (default 50008)
+# for joint state, IMU and commands, and ISAAC_UCX_CAMERA_PORT (default ISAAC_UCX_PORT + 1) for the
+# three cameras. Give the simulator and `dora start` the same values.
+nodes:
+  - id: xr_teleop
+    path: python
+    args: -m dorobot.teleop.xr --robot-profile unitree_g1_23dof_dex1 --source televuer
+    inputs:
+      tick: dora/timer/millis/20
+      joint_state: isaac_g1/joint_state
+      gate_status: robot_gate/gate_status
+      recorder_cmd: recorder/calibrate_xr_cmd
+    outputs:
+      - action_joint
+      - xr_pose_keypoints
+      - xr_gesture
+      - tracking_status
+
+  - id: robot_gate
+    path: python
+    args: -m dorobot.nodes.robot_gate --robot-profile unitree_g1_23dof_dex1 --robot-id g1-shelf-sim
+    inputs:
+      tick: dora/timer/millis/20
+      action_in: xr_teleop/action_joint
+      tracking_status: xr_teleop/tracking_status
+      xr_gesture: xr_teleop/xr_gesture
+      robot_status: isaac_g1/robot_status
+      joint_state: isaac_g1/joint_state
+      cmd_request: zenoh_bridge/cmd_request
+    outputs:
+      - action_joint
+      - estop
+      - release
+      - cmd_response
+      - capabilities
+      - state
+      - safety_event
+      - gate_status
+
+  # arp-sdk's bridge has no mode option: it runs as a peer that only connects to the router
+  # (multicast and gossip off), which behaves like a client.
+  - id: zenoh_bridge
+    path: python
+    args: -m arp_sdk.conformance.zenoh_bridge_node
+    env:
+      ROBOT_ID: g1-shelf-sim
+      ZENOH_LISTEN_ENDPOINT: ""
+      ZENOH_CONNECT_ENDPOINTS: tcp/127.0.0.1:7447
+      ZENOH_BRIDGE_CAPABILITIES_REPUBLISH_S: "5"
+    inputs:
+      cmd_response: robot_gate/cmd_response
+      capabilities: robot_gate/capabilities
+      state: robot_gate/state
+      safety_event: robot_gate/safety_event
+    outputs:
+      - cmd_request
+
+  - id: isaac_g1
+    path: python
+    args: -m dora_isaac_sim_ucx.g1_23_dex1_bridge --backend ucx
+    inputs:
+      tick: dora/timer/millis/20
+      action_joint: robot_gate/action_joint
+      estop: robot_gate/estop
+      release: robot_gate/release
+      xr_gesture: xr_teleop/xr_gesture
+    outputs:
+      - joint_state
+      - imu_state
+      - image_head_rgb
+      - image_left_wrist_rgb
+      - image_right_wrist_rgb
+      - robot_status
+
+  - id: recorder
+    path: python
+    args: >-
+      -m dorobot.pipeline.dora_recorder_node --device-id g1-shelf-sim
+      --robot-profile unitree_g1_23dof_dex1 --zenoh-connect tcp/127.0.0.1:7447 --zenoh-mode client
+    inputs:
+      tick: dora/timer/millis/100
+      joint_state: isaac_g1/joint_state
+      imu_state: isaac_g1/imu_state
+      head_rgb: isaac_g1/image_head_rgb
+      left_wrist_rgb: isaac_g1/image_left_wrist_rgb
+      right_wrist_rgb: isaac_g1/image_right_wrist_rgb
+      action_joint: xr_teleop/action_joint
+      xr_pose_keypoints: xr_teleop/xr_pose_keypoints
+      xr_gesture: xr_teleop/xr_gesture
+      tracking_status: xr_teleop/tracking_status
+      gate_status: robot_gate/gate_status
+    outputs:
+      - calibrate_xr_cmd

@@ -9,6 +9,9 @@ Design invariants:
     latest atomic ``isaac.JointCommand`` (``"IJCM"``). This guarantees
     ``UCXSubscribeJointCommand(timeoutMs=UINT32_MAX)`` never deadlocks physics during
     idle, ``stop``, or ``estop``, and completely decouples camera FPS from control rate.
+  - With ``camera_port`` set, images arrive on a second endpoint (own worker and progress
+    thread) to a second Isaac Sim listener, so ~0.9 MB camera tensors never queue ahead of
+    JointState / JointCommand traffic on the control endpoint.
   - Peer disconnect is treated as a fatal backend fault (Isaac Sim resets the entire
     USD stage on disconnect and never supports mid-run reconnect).
   - ``MockUcxTransport`` exercises the exact same FlatBuffers wire codec in-process
@@ -119,6 +122,7 @@ class UcxTransport:
         host: str = "127.0.0.1",
         port: int = 50008,
         *,
+        camera_port: Optional[int] = None,
         num_joints: int = 6,
         enable_camera: bool = False,
         drain_camera: bool = True,
@@ -136,6 +140,9 @@ class UcxTransport:
     ) -> None:
         self.host = host
         self.port = int(port)
+        self.camera_port = None if camera_port is None else int(camera_port)
+        if self.camera_port == self.port:
+            raise ValueError(f"camera_port must differ from the control port {self.port}")
         self._num_joints = int(num_joints)
         self.enable_camera = bool(enable_camera)
         self.drain_camera = bool(drain_camera or enable_camera)
@@ -171,7 +178,11 @@ class UcxTransport:
         self._ctx = None
         self._worker = None
         self._ep = None
+        self._cam_worker = None
+        self._cam_ep = None
         self._thread: Optional[threading.Thread] = None
+        # The pump's buffers and requests: released only after close() has stopped the workers.
+        self._pump_refs: Optional[list] = None
 
     @property
     def num_joints(self) -> int:
@@ -199,20 +210,11 @@ class UcxTransport:
         self._ctx = lib.UCXContext()
         self._worker = lib.UCXWorker(self._ctx, False, False)
         self._worker.start_progress_thread(False)
-
-        deadline = time.monotonic() + self.connect_timeout_s
-        last_err: Optional[Exception] = None
-        while time.monotonic() < deadline:
-            try:
-                ep = self._worker.create_endpoint_from_hostname(self.host, self.port, True)
-                self._ep = ep
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                time.sleep(self.connect_retry_s)
-        if self._ep is None:
-            self.close()
-            raise ConnectionError(f"Failed to connect to Isaac Sim UCX at {self.host}:{self.port}: {last_err}")
+        self._ep = self._connect(self._worker, self.port, "")
+        if self.camera_port is not None and self._camera_tags:
+            self._cam_worker = lib.UCXWorker(self._ctx, False, False)
+            self._cam_worker.start_progress_thread(False)
+            self._cam_ep = self._connect(self._cam_worker, self.camera_port, " camera listener")
 
         self._thread = threading.Thread(target=self._pump_loop, name="isaac-ucx-pump", daemon=True)
         self._thread.start()
@@ -230,6 +232,18 @@ class UcxTransport:
         # Brief settle window so gravity sag converges before the Dora node emits its first state.
         if self.settle_s > 0.0:
             self._run_connect_settle()
+
+    def _connect(self, worker, port: int, what: str):
+        deadline = time.monotonic() + self.connect_timeout_s
+        last_err: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            try:
+                return worker.create_endpoint_from_hostname(self.host, port, True)
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                time.sleep(self.connect_retry_s)
+        self.close()
+        raise ConnectionError(f"Failed to connect to Isaac Sim UCX{what} at {self.host}:{port}: {last_err}")
 
     def _run_connect_settle(self) -> None:
         first = self.latest_sample()
@@ -268,6 +282,7 @@ class UcxTransport:
 
         assert self._ep is not None
         ep = self._ep
+        cam_ep = self._cam_ep if self._cam_ep is not None else ep
 
         js_buf = np.empty(65536, dtype=np.uint8)
         time_buf = np.empty(4096, dtype=np.uint8)
@@ -280,20 +295,30 @@ class UcxTransport:
 
         image_buffers = {tag: np.empty(65536, dtype=np.uint8) for tag in self._camera_tags}
         image_requests = {
-            tag: ep.tag_recv(Array(buf), lib.UCXXTag(tag)) for tag, buf in image_buffers.items()
+            tag: cam_ep.tag_recv(Array(buf), lib.UCXXTag(tag)) for tag, buf in image_buffers.items()
         }
         image_tensors = {}
         tensor_buffers = {}
         inflight_sends = []
+        # Receives and sends stay posted after this loop returns, and the progress threads write
+        # into their buffers until close() stops them. Keep everything alive until then: freeing it
+        # with this frame was a use-after-free (SIGSEGV when the bridge shut down).
+        self._pump_refs = [
+            js_buf, time_buf, odom_buf, imu_buf, image_buffers, tensor_buffers, inflight_sends, image_requests,
+        ]
 
         try:
             while not self._stop_evt.is_set():
                 if not ep.alive:
                     raise ConnectionError("UCX peer disconnected")
                 ep.raise_on_error()
+                if cam_ep is not ep:
+                    if not cam_ep.alive:
+                        raise ConnectionError("UCX camera peer disconnected")
+                    cam_ep.raise_on_error()
 
                 # Reap completed sends
-                inflight_sends = [(r, b) for (r, b) in inflight_sends if not r.completed]
+                inflight_sends[:] = [(r, b) for (r, b) in inflight_sends if not r.completed]
 
                 if js_req.completed:
                     js_req.check_error()
@@ -390,14 +415,14 @@ class UcxTransport:
                         try:
                             meta = decode_image_meta(image_buffers[tag].tobytes())
                         except WireDecodeError:
-                            image_requests[tag] = ep.tag_recv(Array(image_buffers[tag]), lib.UCXXTag(tag))
+                            image_requests[tag] = cam_ep.tag_recv(Array(image_buffers[tag]), lib.UCXXTag(tag))
                             continue
                         tensor = tensor_buffers.get(tag)
                         if tensor is None or tensor.size < meta.expected_bytes:
                             tensor = rmm.DeviceBuffer(size=max(meta.expected_bytes, 1))
                             tensor_buffers[tag] = tensor
                         image_tensors[tag] = meta
-                        image_requests[tag] = ep.tag_recv(Array(tensor), lib.UCXXTag(tag))
+                        image_requests[tag] = cam_ep.tag_recv(Array(tensor), lib.UCXXTag(tag))
                         continue
                     if self._camera_tags[tag]:
                         tensor = tensor_buffers[tag]
@@ -411,7 +436,7 @@ class UcxTransport:
                         )
                         with self._lock:
                             self._latest_cameras[tag] = frame
-                    image_requests[tag] = ep.tag_recv(Array(image_buffers[tag]), lib.UCXXTag(tag))
+                    image_requests[tag] = cam_ep.tag_recv(Array(image_buffers[tag]), lib.UCXXTag(tag))
 
                 time.sleep(0.0005)
         except Exception as exc:  # noqa: BLE001
@@ -419,6 +444,10 @@ class UcxTransport:
                 with self._lock:
                     self._fault = f"{type(exc).__name__}: {exc}"
                 self._first_sample_evt.set()
+        finally:
+            refs = self._pump_refs
+            if refs is not None:  # None only if close() gave up waiting for this thread
+                refs.extend((js_req, time_req, odom_req, imu_req))
 
     def step_if_sync(self, dt_s: float) -> None:
         # Live Isaac Sim runs asynchronously on the GPU.
@@ -462,24 +491,28 @@ class UcxTransport:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
-        if self._worker is not None:
-            try:
-                self._worker.cancel_inflight_requests()
-            except Exception:  # noqa: BLE001
-                pass
-        if self._ep is not None:
-            try:
-                self._ep.close_blocking(100, 5)
-            except Exception:  # noqa: BLE001
-                pass
-            self._ep = None
-        if self._worker is not None:
-            try:
-                self._worker.stop_progress_thread()
-            except Exception:  # noqa: BLE001
-                pass
-            self._worker = None
+        for worker in (self._cam_worker, self._worker):
+            if worker is not None:
+                try:
+                    worker.cancel_inflight_requests()
+                except Exception:  # noqa: BLE001
+                    pass
+        for ep in (self._cam_ep, self._ep):
+            if ep is not None:
+                try:
+                    ep.close_blocking(100, 5)
+                except Exception:  # noqa: BLE001
+                    pass
+        self._cam_ep = self._ep = None
+        for worker in (self._cam_worker, self._worker):
+            if worker is not None:
+                try:
+                    worker.stop_progress_thread()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._cam_worker = self._worker = None
         self._ctx = None
+        self._pump_refs = None
 
 
 # ------------------------------------------------------------------ wire-faithful mock transport

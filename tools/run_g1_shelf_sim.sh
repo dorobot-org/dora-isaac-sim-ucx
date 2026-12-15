@@ -46,7 +46,7 @@ exec docker run --rm --init --network host --entrypoint "" --gpus all \
   --env ACCEPT_EULA=Y --env OMNI_ENV_PRIVACY_CONSENT=Y --env NVIDIA_DRIVER_CAPABILITIES=all \
   --env XDG_CACHE_HOME=/isaac-sim/.cache --env XDG_CONFIG_HOME=/isaac-sim/.config \
   --env XDG_DATA_HOME=/isaac-sim/.local/share \
-  --env ISAAC_UCX_PORT --env G1_URDF \
+  --env ISAAC_UCX_PORT --env ISAAC_UCX_CAMERA_PORT --env G1_URDF \
   --volume "$cache/cache:/isaac-sim/.cache:rw" \
   --volume "$cache/config:/isaac-sim/.config:rw" \
   --volume "$cache/user-data:/isaac-sim/.local/share:rw" \

@@ -10,6 +10,9 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 ISAAC = EXAMPLES / "dataflow-g1-23-dex1-isaac-record.yml"
 FAKE = EXAMPLES / "dataflow-g1-23-dex1-fake-record.yml"
 TELEVUER = EXAMPLES / "dataflow-g1-23-dex1-isaac-televuer-record.yml"
+CONTROLLERS = EXAMPLES / "dataflow-g1-23-dex1-isaac-controllers-record.yml"
+ALL_RECORD = [ISAAC, FAKE, TELEVUER, CONTROLLERS]
+CONTROLLERS_PROFILE = "unitree_g1_23dof_dex1_isaac_controllers"
 NODE_IDS = {"xr_teleop", "robot_gate", "zenoh_bridge", "isaac_g1", "recorder"}
 GATE_OUTPUTS = {
     "action_joint", "estop", "release", "cmd_response", "capabilities", "state", "safety_event",
@@ -72,6 +75,8 @@ def test_record_dataflow_wires_the_gate_and_recorder(path):
     recorder = nodes["recorder"]
     assert "--zenoh-connect tcp/127.0.0.1:7447 --zenoh-mode client" in recorder["args"]
     assert recorder["inputs"]["tick"] == "dora/timer/millis/100"
+    assert recorder["inputs"]["action_joint"] == "robot_gate/action_joint"
+    assert recorder["inputs"]["intent_joint"] == "xr_teleop/action_joint"
     assert recorder["inputs"]["head_rgb"] == "isaac_g1/image_head_rgb"
     assert recorder["inputs"]["gate_status"] == "robot_gate/gate_status"
     assert recorder["outputs"] == ["calibrate_xr_cmd"]
@@ -114,3 +119,90 @@ def test_televuer_record_differs_from_isaac_record_only_in_xr_source():
     assert real[real.index("--source") + 1] == "televuer"
     assert "--scenario" not in real
     assert _strip_xr_source(TELEVUER) == _strip_xr_source(ISAAC)
+
+
+def _arg_value(args, flag):
+    tokens = args.split()
+    assert tokens.count(flag) == 1, flag
+    return tokens[tokens.index(flag) + 1]
+
+
+@pytest.mark.parametrize("path", ALL_RECORD, ids=lambda p: p.stem)
+def test_all_record_dataflows_take_action_from_gate_and_intent_from_xr(path):
+    recorder = _nodes(path)["recorder"]
+    assert recorder["inputs"]["action_joint"] == "robot_gate/action_joint"
+    assert recorder["inputs"]["intent_joint"] == "xr_teleop/action_joint"
+    assert _arg_value(recorder["args"], "--action-definition") == "gate_forwarded"
+
+
+@pytest.mark.parametrize("path", ALL_RECORD, ids=lambda p: p.stem)
+def test_all_record_dataflows_wire_gate_status_and_joint_state_to_xr(path):
+    inputs = _nodes(path)["xr_teleop"]["inputs"]
+    assert inputs["gate_status"] == "robot_gate/gate_status"
+    assert inputs["joint_state"] == "isaac_g1/joint_state"
+
+
+def test_controllers_dataflow_uses_isaac_controllers_profile_everywhere():
+    nodes = _nodes(CONTROLLERS)
+    for node_id in ("xr_teleop", "robot_gate", "recorder"):
+        assert _arg_value(nodes[node_id]["args"], "--robot-profile") == CONTROLLERS_PROFILE, node_id
+
+
+def _declared_diff(df):
+    """Reduce a controllers or televuer dataflow to what must be identical between them."""
+    for node in df["nodes"]:
+        args = node["args"].split()
+        if node["id"] in ("xr_teleop", "robot_gate", "recorder"):
+            args[args.index("--robot-profile") + 1] = "PROFILE"
+        if node["id"] == "recorder":
+            kept, skip = [], False
+            for arg in args:
+                if arg in ("--collection-meta", "--collection-meta-env"):
+                    skip = True
+                elif skip:
+                    skip = False
+                else:
+                    kept.append(arg)
+            args = kept
+        node["args"] = " ".join(args)
+        if node["id"] == "xr_teleop":
+            for port in (
+                "isaac_g1/image_head_rgb", "isaac_g1/image_left_wrist_rgb",
+                "isaac_g1/image_right_wrist_rgb", "recorder/recorder_status",
+            ):
+                node["inputs"] = {k: v for k, v in node["inputs"].items() if v != port}
+            node["outputs"] = [o for o in node["outputs"] if o != "xr_controls"]
+        if node["id"] == "recorder":
+            node["inputs"].pop("xr_controls", None)
+            node["outputs"] = [o for o in node["outputs"] if o != "recorder_status"]
+    return df
+
+
+def test_controllers_dataflow_differs_from_televuer_only_in_declared_lines():
+    controllers, televuer = (yaml.safe_load(p.read_text()) for p in (CONTROLLERS, TELEVUER))
+    nodes = {n["id"]: n for n in controllers["nodes"]}
+    xr, recorder = nodes["xr_teleop"], nodes["recorder"]
+    for suffix in ("image_head_rgb", "image_left_wrist_rgb", "image_right_wrist_rgb"):
+        assert f"isaac_g1/{suffix}" in xr["inputs"].values()
+    assert "recorder/recorder_status" in xr["inputs"].values()
+    assert "xr_controls" in xr["outputs"]
+    assert recorder["inputs"]["xr_controls"] == "xr_teleop/xr_controls"
+    assert "recorder_status" in recorder["outputs"]
+    assert recorder["args"].split().count("--collection-meta") == 6
+    assert _declared_diff(controllers) == _declared_diff(televuer)
+
+
+def test_controllers_dataflow_collection_meta_uses_one_flag_per_pair():
+    tokens = _nodes(CONTROLLERS)["recorder"]["args"].split()
+    meta = [tokens[i + 1] for i, t in enumerate(tokens) if t == "--collection-meta"]
+    assert meta == [
+        "real_or_sim=sim", "input=controllers", "xr_impl=televuer", "xr_commit=766de45",
+        "camera_source=isaac", "profile_variant=isaac_controllers",
+    ]
+    env = [tokens[i + 1] for i, t in enumerate(tokens) if t == "--collection-meta-env"]
+    assert env == ["headset=DOROBOT_HEADSET"]
+    # argparse action="append": every flag is followed by exactly one KEY=VALUE token.
+    for i, t in enumerate(tokens):
+        if t.startswith("--collection-meta"):
+            assert "=" in tokens[i + 1] and not tokens[i + 1].startswith("--")
+            assert i + 2 == len(tokens) or tokens[i + 2].startswith("--")

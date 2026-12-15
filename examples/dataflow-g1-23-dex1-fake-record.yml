@@ -79,6 +79,7 @@ nodes:
     args: >-
       -m dorobot.pipeline.dora_recorder_node --device-id g1-shelf-sim
       --robot-profile unitree_g1_23dof_dex1 --zenoh-connect tcp/127.0.0.1:7447 --zenoh-mode client
+      --action-definition gate_forwarded
     inputs:
       tick: dora/timer/millis/100
       joint_state: isaac_g1/joint_state
@@ -86,7 +87,8 @@ nodes:
       head_rgb: isaac_g1/image_head_rgb
       left_wrist_rgb: isaac_g1/image_left_wrist_rgb
       right_wrist_rgb: isaac_g1/image_right_wrist_rgb
-      action_joint: xr_teleop/action_joint
+      action_joint: robot_gate/action_joint
+      intent_joint: xr_teleop/action_joint
       xr_pose_keypoints: xr_teleop/xr_pose_keypoints
       xr_gesture: xr_teleop/xr_gesture
       tracking_status: xr_teleop/tracking_status

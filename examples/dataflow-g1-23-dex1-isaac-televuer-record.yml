@@ -3,12 +3,14 @@
 # This is dataflow-g1-23-dex1-isaac-record.yml with xr_teleop reading `--source televuer`
 # instead of `--source mock`; nothing else differs (tests/test_g1_record_dataflow.py checks that).
 #
-# Quest: open https://192.168.1.231:8012 in the headset browser (vuer's default port 8012) and
-# accept the certificate once.
-# Certificate: televuer looks for it in this order: env XR_TELEOP_CERT + XR_TELEOP_KEY, then
-# ~/.config/xr_teleoperate/{cert,key}.pem, then a bundled cert with the wrong SAN. This file sets
-# no TLS env; the S2 cert (~/.config/dorobot/televuer/{cert,key}.pem, SAN IP:192.168.1.231 +
-# DNS:epyc) is found through symlinks ~/.config/xr_teleoperate/{cert,key}.pem pointing at it.
+# Quest: open https://<host-ip>:8012/?ws=wss://<host-ip>:8012 in the headset browser (vuer's
+# default port 8012) and accept the certificate once. Without `?ws=` the page loads but never opens
+# its websocket. Host setup and operator steps: dorobot docs/collection/s2-isaac-quest.md.
+# Certificate: televuer takes its constructor arguments first (dorobot passes none), then env
+# XR_TELEOP_CERT + XR_TELEOP_KEY, then ~/.config/xr_teleoperate/{cert,key}.pem, then a bundled cert
+# with the wrong SAN. This file sets no TLS env; the S2 cert (~/.config/dorobot/televuer/
+# {cert,key}.pem, SAN with the host's LAN IP and hostname) is found through symlinks
+# ~/.config/xr_teleoperate/{cert,key}.pem pointing at it.
 # Exporting XR_TELEOP_CERT/XR_TELEOP_KEY before `dora run` takes precedence over the symlinks.
 # Operator view: Quest pass-through, looking at the Isaac viewport on the monitor (head_rgb is
 # not sent into the headset).

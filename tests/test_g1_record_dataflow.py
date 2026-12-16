@@ -13,6 +13,8 @@ TELEVUER = EXAMPLES / "dataflow-g1-23-dex1-isaac-televuer-record.yml"
 CONTROLLERS = EXAMPLES / "dataflow-g1-23-dex1-isaac-controllers-record.yml"
 ALL_RECORD = [ISAAC, FAKE, TELEVUER, CONTROLLERS]
 CONTROLLERS_PROFILE = "unitree_g1_23dof_dex1_isaac_controllers"
+# Its profile lets a controller button discard a take, so a discarded one must stay recoverable.
+KEEP_DISCARDED = " --keep-discarded --purge-discarded-after-days 7"
 NODE_IDS = {"xr_teleop", "robot_gate", "zenoh_bridge", "isaac_g1", "recorder"}
 GATE_OUTPUTS = {
     "action_joint", "estop", "release", "cmd_response", "capabilities", "state", "safety_event",
@@ -164,7 +166,7 @@ def _declared_diff(df):
                 else:
                     kept.append(arg)
             args = kept
-        node["args"] = " ".join(args)
+        node["args"] = " ".join(args).replace(KEEP_DISCARDED, "")
         if node["id"] == "xr_teleop":
             for port in (
                 "isaac_g1/image_head_rgb", "isaac_g1/image_left_wrist_rgb",
@@ -189,6 +191,7 @@ def test_controllers_dataflow_differs_from_televuer_only_in_declared_lines():
     assert recorder["inputs"]["xr_controls"] == "xr_teleop/xr_controls"
     assert "recorder_status" in recorder["outputs"]
     assert recorder["args"].split().count("--collection-meta") == 6
+    assert KEEP_DISCARDED in recorder["args"]
     assert _declared_diff(controllers) == _declared_diff(televuer)
 
 

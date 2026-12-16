@@ -103,7 +103,7 @@ nodes:
     args: >-
       -m dorobot.pipeline.dora_recorder_node --device-id g1-shelf-sim
       --robot-profile unitree_g1_23dof_dex1_isaac_controllers --zenoh-connect tcp/127.0.0.1:7447 --zenoh-mode client
-      --action-definition gate_forwarded
+      --action-definition gate_forwarded --keep-discarded --purge-discarded-after-days 7
       --collection-meta real_or_sim=sim --collection-meta input=controllers
       --collection-meta xr_impl=televuer --collection-meta xr_commit=766de45
       --collection-meta camera_source=isaac --collection-meta profile_variant=isaac_controllers

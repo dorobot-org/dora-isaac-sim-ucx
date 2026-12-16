@@ -62,3 +62,12 @@ def test_dex1_action_zero_opens_isaac_fingers():
     for name in bridge.JOINT_NAMES_25[bridge.BODY_COUNT:]:
         np.testing.assert_allclose(_finger_targets(sim, name), MAP["grippers"][name]["open_m"])
     np.testing.assert_allclose(state[bridge.BODY_COUNT:], [0.0, 0.0])
+
+
+def test_dex1_action_half_is_the_midpoint_of_the_stroke():
+    sim, state = _drive(0.5)
+    for name in bridge.JOINT_NAMES_25[bridge.BODY_COUNT:]:
+        gripper = MAP["grippers"][name]
+        mid = (gripper["open_m"] + gripper["closed_m"]) / 2
+        np.testing.assert_allclose(_finger_targets(sim, name), mid)
+    np.testing.assert_allclose(state[bridge.BODY_COUNT:], [0.5, 0.5], atol=1e-6)

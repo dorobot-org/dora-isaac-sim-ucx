@@ -206,3 +206,13 @@ def test_controllers_dataflow_collection_meta_uses_one_flag_per_pair():
         if t.startswith("--collection-meta"):
             assert "=" in tokens[i + 1] and not tokens[i + 1].startswith("--")
             assert i + 2 == len(tokens) or tokens[i + 2].startswith("--")
+
+
+def test_controllers_dataflow_names_camera_inputs_as_xr_teleop_reads_them():
+    inputs = _nodes(CONTROLLERS)["xr_teleop"]["inputs"]
+    cameras = {k: v for k, v in inputs.items() if k.endswith("_rgb")}
+    assert cameras == {
+        "head_rgb": "isaac_g1/image_head_rgb",
+        "left_wrist_rgb": "isaac_g1/image_left_wrist_rgb",
+        "right_wrist_rgb": "isaac_g1/image_right_wrist_rgb",
+    }

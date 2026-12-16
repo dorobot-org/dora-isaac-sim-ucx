@@ -19,7 +19,6 @@
 # (port 9010) and, through zenoh_bridge, the ARP vendor verbs on robot/g1-shelf-sim/*. The
 # dorobot recorder records episodes on dorobot/g1-shelf-sim/recorder/cmd. Start a Zenoh router
 # first: `dorobot zenoh-router --listen tcp/127.0.0.1:7447`.
-# dataflow-g1-23-dex1-fake-record.yml is this file with `--backend fake` (no Isaac Sim needed).
 # isaac_g1 connects to two UCX listeners of tools/run_g1_shelf_sim.sh: ISAAC_UCX_PORT (default 50008)
 # for joint state, IMU and commands, and ISAAC_UCX_CAMERA_PORT (default ISAAC_UCX_PORT + 1) for the
 # three cameras. Give the simulator and `dora start` the same values.
@@ -32,9 +31,9 @@ nodes:
       joint_state: isaac_g1/joint_state
       gate_status: robot_gate/gate_status
       recorder_cmd: recorder/calibrate_xr_cmd
-      image_head_rgb: isaac_g1/image_head_rgb
-      image_left_wrist_rgb: isaac_g1/image_left_wrist_rgb
-      image_right_wrist_rgb: isaac_g1/image_right_wrist_rgb
+      head_rgb: isaac_g1/image_head_rgb
+      left_wrist_rgb: isaac_g1/image_left_wrist_rgb
+      right_wrist_rgb: isaac_g1/image_right_wrist_rgb
       recorder_status: recorder/recorder_status
     outputs:
       - action_joint

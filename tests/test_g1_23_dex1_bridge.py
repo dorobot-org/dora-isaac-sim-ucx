@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 import gc
 import importlib.util
+import itertools
+import json
 import os
 from pathlib import Path
+import random
 import sys
 import time
+from typing import NamedTuple
 import weakref
 
 import numpy as np
@@ -12,6 +16,8 @@ import pyarrow as pa
 import pytest
 import yaml
 
+from dora_isaac_sim_ucx import g1_23_dex1_bridge as g1_bridge
+from dora_isaac_sim_ucx import release_stop as rs
 from dora_isaac_sim_ucx.transport import CameraFrame, ImuSample, JointSample
 
 MAP = yaml.safe_load(
@@ -291,7 +297,10 @@ def test_fault_reports_fault(bridge_module):
     sim.transport.fault_reason = lambda: "ucx down"
     status = sim.robot_status()
     assert (status["state"], status["fault"]) == ("FAULT", "ucx down")
-    assert set(status) == {"state", "estop_reason", "estop_id", "release_id", "fault", "ts_ns"}
+    assert set(status) == {
+        "state", "estop_reason", "estop_id", "release_id", "fault", "ts_ns",
+        "release_hold", "release_mode", "release_mode_reason", "arms", "release_session", "limits",
+    }
     sim.estop()
     assert sim.robot_status()["state"] == "ESTOPPED"
 
@@ -676,3 +685,806 @@ def test_bridge_live_transport_connects_cameras_on_the_camera_port(bridge_module
     assert transport.num_joints == len(MAP["ucx_joint_names"])
     assert set(transport._camera_tags) == set(bridge_module.CAMERA_TAGS.values())
     assert transport.drain_imu
+
+
+# ------------------------------------------------------------------ stop on Grip release (design §4.8)
+#
+# The real bridge on its fake sim, a fake monotonic clock and a backend that keeps every set_command with two
+# times: the decide time (the clock when the write entered the backend: nothing moves the clock between a tick's
+# start and its write) and the return time (the clock after it; later only when a test makes that write slow).
+# Every case is judged on those writes and on robot_status(), as the driver's tests are
+# (unitree-g1-dora-node tests/test_rnc1_release_stop.py, whose helpers and checks these follow).
+
+MS = 1_000_000
+TICK_MS = 20
+LEFT, RIGHT, ARMS = slice(13, 18), slice(18, 23), slice(13, 23)
+A = rs.DECEL_RAD_S2
+EPS = 2e-6  # float32 targets
+BOOT = "boot-1"
+ABSENT = object()
+
+
+class Write(NamedTuple):
+    pose: np.ndarray  # the 27 wire values: the 23 body joints (canonical order in the fake), then the fingers
+    decide_ns: int
+    return_ns: int
+
+
+class Rig:
+    """The fake sim with a recording backend; ``delays_ms`` maps a write's index to the time spent inside it."""
+
+    def __init__(self):
+        self.clock = Clock()
+        self.sim = g1_bridge.G1FakeSim(mono_ns=self.clock)
+        self.log: list[Write] = []
+        self.delays_ms: dict[int, float] = {}
+        self.latched_at = None
+        self.last_capture = -1
+        set_command = self.sim.transport.set_command
+
+        def recorded(value):
+            decide = self.clock.ns
+            self.clock.ns += round(self.delays_ms.get(len(self.log), 0) * MS)
+            set_command(value)
+            self.log.append(Write(np.array(value, dtype=float), decide, self.clock.ns))
+
+        self.sim.transport.set_command = recorded
+        self.sim.tick()  # the first write: the measured pose
+
+    def advance(self, ms):
+        self.clock.ns += round(ms * MS)
+
+    def tick(self, gap_ms=0.0):
+        self.advance(gap_ms)
+        self.sim.tick()
+
+    @property
+    def status(self):
+        return self.sim.robot_status()
+
+
+def frame(rig, target=None, *, clutch=(1, 1), seq=(0, 0), gen=5, scope="B", boot=BOOT, age_ms=0, tracking="OK"):
+    """One action_joint frame received now, its keys as dora gives them (lists); ``ABSENT`` leaves a key out. A
+    fresh frame at the clock reading of the last one comes 1 ms later, so that its capture is newer, as xr's are."""
+    if age_ms == 0 and rig.clock.ns <= rig.last_capture:
+        rig.advance(1)
+    capture = rig.clock.ns - round(age_ms * MS)
+    rig.last_capture = max(capture, rig.last_capture)
+    metadata = {
+        "source_id": "test_xr", "calibration_id": "test", "tracking_state": tracking,
+        "capture_monotonic_ns": capture, "capture_utc_ns": capture + 1_700_000_000_000_000_000,
+    }
+    for name, value in (
+        ("clutch", clutch), ("release_seq", seq), ("forward_gen", gen), ("forward_scope", scope),
+        ("forward_boot", boot),
+    ):
+        if value is not ABSENT:
+            metadata[name] = list(value) if isinstance(value, tuple) else value
+    target = here(rig) if target is None else target
+    return rig.sim.action_joint(np.asarray(target, dtype=np.float32), metadata)
+
+
+def here(rig):
+    """The command written last as the 25-value stream (grippers open, where the fake starts)."""
+    target = np.zeros(25)
+    target[:23] = rig.log[-1].pose[:23]
+    return target
+
+
+def arms(rig):
+    return rig.status["arms"]
+
+
+def states(rig):
+    return [arm["state"] for arm in arms(rig)]
+
+
+def status_counts(rig):
+    limits = rig.status["limits"]
+    return {name: limits[f"release_{name}"] for name in ("stops", "refusals", "malformed", "stale")}
+
+
+def engaged(rig, *, ticks=3, **keys):
+    """Both arms engaged where they are: the session is `on`, both arms FOLLOW."""
+    for _ in range(ticks):
+        rig.advance(TICK_MS)
+        assert frame(rig, **keys)
+        rig.tick()
+    assert rig.status["release_mode"] == "on" and states(rig) == ["follow", "follow"], rig.status
+    return rig
+
+
+def drive(rig, v, ticks=3, *, lag=(4,), right=None, **keys):
+    """Follow with the left arm's joints at ``v`` rad/s, one 20 ms tick per frame: the ``lag`` joints chase a
+    target far ahead at the 4 rad/s limit, the others land on targets ``v`` x 20 ms ahead."""
+    v = np.asarray(v, dtype=float)
+    for _ in range(ticks):
+        rig.advance(TICK_MS)
+        target = here(rig)
+        target[LEFT] += v * TICK_MS / 1000
+        for joint in lag:
+            target[13 + joint] += np.sign(v[joint]) * 1.0
+        if right is not None:
+            target[RIGHT] += right
+        frame(rig, target, **keys)
+        rig.tick()
+    return rig
+
+
+def release(rig, *, seq=(1, 0), clutch=(0, 1), phase_ms=7.0, target=None, **keys):
+    """The left arm's release frame ``phase_ms`` after now: returns its receipt time, the latch T_L. The writes
+    from ``rig.latched_at`` on are the ones after it."""
+    rig.advance(phase_ms)
+    rig.latched_at = len(rig.log)
+    frame(rig, target, clutch=clutch, seq=seq, **keys)
+    return rig.clock.ns
+
+
+def released_ticks(rig, ticks, *, seq=(1, 0), frames=True, gap_ms=TICK_MS, **keys):
+    """Ticks after a release; each gets a frame first in which the released left arm's target is far away (the
+    bridge must not look at it) and the right arm holds."""
+    for _ in range(ticks):
+        rig.advance(gap_ms)
+        if frames:
+            target = here(rig)
+            target[LEFT] += 0.5
+            frame(rig, target, clutch=(0, 1), seq=seq, **keys)
+        rig.tick()
+
+
+def held_rig(*, seq=1, **keys):
+    """The left arm followed at 4 rad/s, was released and is HELD (scope B, generation 5 unless ``keys`` say)."""
+    rig = engaged(Rig(), **keys)
+    drive(rig, [0, 0, 0, 0, 4], 2, **keys)
+    release(rig, seq=(seq, 0), **keys)
+    released_ticks(rig, 8, seq=(seq, 0), **keys)
+    assert states(rig)[0] == "held", arms(rig)
+    held = np.array(arms(rig)[0]["held"])
+    np.testing.assert_array_equal(here(rig)[LEFT], held)
+    return rig, held
+
+
+def assert_left_at(writes, held):
+    assert writes, "expected writes"
+    for write in writes:
+        np.testing.assert_array_equal(write.pose[LEFT], held)
+
+
+# -- following, by time
+
+
+@pytest.mark.parametrize("keys", ["on", "none"])
+def test_follow_is_time_limited(keys):
+    """§4.8: each step <= 4 rad/s x min(dt, 20 ms), dt since the last set_command; dt = 0 moves nothing."""
+    session = {} if keys == "on" else {
+        "clutch": ABSENT, "seq": ABSENT, "gen": ABSENT, "scope": ABSENT, "boot": ABSENT,
+    }
+    rig = Rig()
+    far = here(rig)
+    far[12:23] += 2.0
+    far[23:] = 1.0
+    for gap_ms, steps in ((5, 12), (20, 6), (50, 2)):
+        for _ in range(steps):
+            rig.advance(gap_ms)
+            assert frame(rig, far, **session)
+            rig.tick()
+        for before, after in itertools.pairwise(rig.log[-steps:]):
+            step = np.abs(after.pose[12:23] - before.pose[12:23])
+            dt_s = min(after.decide_ns - before.return_ns, 20 * MS) / 1e9
+            assert np.all(step <= 4.0 * dt_s + EPS), (gap_ms, step)
+            assert np.all(step >= 4.0 * dt_s - EPS), (gap_ms, step)  # and it does follow at the full rate
+            assert (after.return_ns - before.return_ns) / 1e9 * 4.0 >= step.max() - EPS
+    rig.advance(TICK_MS)
+    assert frame(rig, far, **session)
+    rig.tick()
+    index = len(rig.log)
+    rig.tick()  # dt = 0: the command does not change (it may be sent again)
+    rig.tick()
+    for write in rig.log[index:]:
+        np.testing.assert_array_equal(write.pose, rig.log[index - 1].pose)
+    assert rig.status["release_mode"] == ("on" if keys == "on" else "legacy")
+
+
+# -- the law, on the writes (same law, same checks as the driver)
+
+
+def check_writes(rig, latch, *, arm=LEFT, stop=None):
+    """G1–G4 (§4.3) on the writes of one released arm, and its published stop against them."""
+    log = rig.log
+    pre, post = log[:rig.latched_at], log[rig.latched_at:]
+    stop = arms(rig)[0]["stop"] if stop is None else stop
+    budget = min(pre[-1].decide_ns - pre[-2].return_ns, 20 * MS)
+    v0 = (pre[-1].pose[arm] - pre[-2].pose[arm]) / (budget / 1e9)
+    if pre[-1].return_ns < latch - rs.V0_MAX_AGE_NS:
+        v0 = np.zeros(5)
+    V = np.abs(v0).max()
+    assert stop["latch_ns"] == latch and stop["v0_max"] == pytest.approx(V, abs=1e-3)
+    held_ns = stop["held_ns"]
+    assert held_ns is not None and stop["end"] is not None
+    start = pre[-1].pose[arm]
+    prev, prev_decide, prev_return, prev_plan = pre[-1].pose[arm], pre[-1].decide_ns, pre[-1].return_ns, np.abs(v0)
+    moving = []
+    for w in post:
+        step = w.pose[arm] - prev
+        s = 0.0 if V == 0 else max(0.0, 1 - A * (w.decide_ns - latch) / 1e9 / V)
+        plan = s * np.abs(v0)
+        if np.abs(step).max() > EPS:
+            moving.append(w)
+            assert w.decide_ns <= held_ns, "G2: no motion after HELD"
+            assert w.decide_ns - prev_decide <= rs.GAP_NS, "G2: no motion after a gap"
+            assert (w.decide_ns - latch) * A < V * 1e9, "G1: decided before T_L + V/A"
+            assert np.all(step * np.sign(v0) >= -EPS), "only along v0"
+            dt = (w.return_ns - prev_return) / 1e9
+            assert np.all(np.abs(step) <= plan * dt + EPS), "G4: actual rate <= this step's plan"
+            assert np.all(np.abs(step) <= prev_plan * dt + EPS), "G4: <= the last step's plan"
+        assert np.all(plan <= prev_plan + 1e-12)
+        prev, prev_decide, prev_return, prev_plan = w.pose[arm], w.decide_ns, w.return_ns, plan
+    total = np.abs(post[-1].pose[arm] - start) if post else np.zeros(5)
+    assert np.all(total <= np.abs(v0) * V / (2 * A) + EPS), "G3"
+    in_stop = [w for w in post if w.decide_ns <= held_ns]
+    assert stop["max_return_ms"] == pytest.approx(max(w.return_ns - w.decide_ns for w in in_stop) / 1e6)
+    if moving:
+        assert (stop["last_move_decide_ns"], stop["last_move_return_ns"]) == (
+            moving[-1].decide_ns, moving[-1].return_ns,
+        )
+    else:
+        assert stop["last_move_decide_ns"] is None
+    poses = [pre[-1].pose[arm], *[w.pose[arm] for w in post]]
+    zero = [w for w, a, b in zip(post, poses, poses[1:]) if w.decide_ns >= held_ns and np.abs(b - a).max() <= EPS]
+    assert stop["first_zero_return_ns"] == (zero[0].return_ns if zero else None)
+    assert any(w.decide_ns == held_ns for w in post) or stop["end"] == "dropout"
+    return v0, moving
+
+
+def _s42():
+    rng = random.Random(42)
+    return [(TICK_MS, 0.0)] + [(rng.choice([0, 1, 3, 8, 12, 20, 20, 25, 35, 45]), 0.0) for _ in range(14)]
+
+
+def _s44():
+    rng = random.Random(44)
+    return [(TICK_MS, rng.randint(1, 19) if rng.random() < 0.35 else 0.0) for _ in range(15)]
+
+
+SCHEDULES = {
+    "normal": [(TICK_MS, 0.0)] * 6,
+    "dense_after_a_stall": [(65, 0.0)] + [(5, 0.0)] * 5,
+    "s42": _s42(),  # random intervals, a zero one among them (b = 0)
+    "s44": _s44(),  # 20 ms ticks, a third of the writes 1-19 ms slow inside the backend
+}
+
+
+def _case_one_joint():
+    return drive(engaged(Rig()), [0, 0, 0, 0, 4], 3), "rest"
+
+
+def _case_five_joints():
+    return drive(engaged(Rig()), [4, 1, 0.3, -2, 0.5], 3, lag=(0,)), "rest"
+
+
+def _case_all_five_lead():
+    return drive(engaged(Rig()), [4, -4, 4, -4, 4], 2, lag=range(5)), "rest"
+
+
+def _case_target_reverses():
+    """The fourth joint's last target turned back onto the command: it stops at once, the first decelerates."""
+    rig = drive(engaged(Rig()), [4, 0, 0, -2, 0], 2, lag=(0,))
+    rig.advance(TICK_MS)
+    target = here(rig)
+    target[13] += 1.0
+    target[16] += 0.01
+    frame(rig, target)
+    rig.tick()
+    return rig, "rest"
+
+
+def _case_target():
+    """The last target 0.02 rad ahead: the arm stops on it."""
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    rig.advance(TICK_MS)
+    target = here(rig)
+    target[17] += 0.1
+    frame(rig, target)
+    rig.tick()
+    return rig, "target"
+
+
+def _case_joint_limit():
+    """0.04 rad short of the wrist's limit, its target beyond: the target is clipped to the limit on receipt, so
+    the arm stops on it there (the bridge's guard, the same clip, never has to cut a step)."""
+    rig = engaged(Rig())
+    limit = MAP["limits_rad"][17][1]
+    while here(rig)[17] < limit - 0.12 - 1e-9:
+        rig.advance(TICK_MS)
+        target = here(rig)
+        target[17] = limit - 0.12
+        frame(rig, target)
+        rig.tick()
+    return drive(rig, [0, 0, 0, 0, 4], 1), "target"
+
+
+CASES = {
+    "one_joint": _case_one_joint, "five_joints": _case_five_joints, "all_five_lead": _case_all_five_lead,
+    "target_reverses": _case_target_reverses, "target": _case_target, "joint_limit": _case_joint_limit,
+}
+
+
+def run_schedule(rig, schedule, *, phase_ms=7.0, frames=True, more=30):
+    """Release the left arm ``phase_ms`` after the last write, then tick by ``schedule`` (gap from the last
+    write's return, in-write delay), then every 20 ms until it is HELD. Returns T_L."""
+    phase_ms = min(phase_ms, schedule[0][0] - 1)
+    latch = release(rig, phase_ms=phase_ms)
+    for i, (gap, delay) in enumerate([*schedule, *[(TICK_MS, 0.0)] * more]):
+        if states(rig)[0] == "held" and i >= len(schedule):
+            break
+        if delay:
+            rig.delays_ms[len(rig.log)] = delay
+        rig.advance(gap - (phase_ms if i == 0 else 0))
+        if frames:
+            target = here(rig)
+            target[LEFT] += 0.5
+            frame(rig, target, clutch=(0, 1), seq=(1, 0))
+        rig.tick()
+    return latch
+
+
+@pytest.mark.parametrize("schedule", SCHEDULES)
+@pytest.mark.parametrize("case", CASES)
+def test_release_stop_matches_driver_law(case, schedule):
+    """G1–G4 on the writes, as the driver: the same module, the same law, the same checks."""
+    rig, end = CASES[case]()
+    latch = run_schedule(rig, SCHEDULES[schedule])
+    assert states(rig) == ["held", "follow"], arms(rig)
+    v0, moving = check_writes(rig, latch)
+    stop = arms(rig)[0]["stop"]
+    assert (stop["session"], stop["boot"], stop["gen"], stop["arm"], stop["seq"], stop["cause"]) == (
+        "B", BOOT, 5, "left", 1, "seq",
+    )
+    if schedule == "normal":
+        assert stop["end"] == end
+        assert moving  # it did decelerate before it held
+    elif schedule == "dense_after_a_stall":
+        assert stop["end"] == "gap" and not moving  # the first decide 65 ms after the last: held where it is
+    else:
+        assert stop["end"] in {end, "rest", "gap"}
+    if end == "target" and stop["end"] == "target":
+        assert moving[-1].decide_ns == stop["held_ns"]  # the HELD write lands on the target
+    if case == "five_joints":
+        np.testing.assert_allclose(v0, [4, 1, 0.3, -2, 0.5], atol=1e-4)
+    if case == "all_five_lead":
+        np.testing.assert_allclose(v0, [4, -4, 4, -4, 4], rtol=1e-5)
+        post = rig.log[rig.latched_at - 1:]
+        for before, after in itertools.pairwise(post):
+            step = after.pose[LEFT] - before.pose[LEFT]
+            if np.abs(step).max() > EPS:
+                times = step / v0  # one shared scale: every joint the same time at its own latch velocity
+                assert np.all(times > 0) and times.max() - times.min() < 1e-8, times
+    if case == "joint_limit":
+        assert all(w.pose[17] <= MAP["limits_rad"][17][1] for w in rig.log)
+    if case in ("target_reverses", "five_joints"):
+        post = [w for w in rig.log if w.decide_ns >= latch]
+        for joint in (1, 2, 3, 4) if case == "five_joints" else (3,):  # on their targets: they never move
+            assert len({float(w.pose[13 + joint]) for w in post}) <= 1
+    # HELD is not an estop: the actions go on, the right arm still follows
+    assert rig.status["state"] == "RUNNING"
+
+
+def test_release_stop_edges_match_driver_law():
+    # V = 0: the last write before the latch did not move the arm (dt = 0): HELD at the first tick, nothing moves
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    rig.tick()  # a write that holds
+    latch = release(rig)
+    index = len(rig.log)
+    released_ticks(rig, 1)
+    stop = arms(rig)[0]["stop"]
+    assert (states(rig)[0], stop["end"], stop["held_ns"], stop["v0_max"]) == ("held", "v0", latch + 20 * MS, 0.0)
+    assert_left_at(rig.log[index - 1:], here(rig)[LEFT])
+    # v0 is 0 when the last write returned more than 40 ms before the latch
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    release(rig, phase_ms=41)
+    index = len(rig.log)
+    released_ticks(rig, 1, gap_ms=1)
+    stop = arms(rig)[0]["stop"]
+    assert (states(rig)[0], stop["end"], stop["v0_max"]) == ("held", "v0", 0.0)
+    assert_left_at(rig.log[index - 1:], here(rig)[LEFT])
+    # a gap: the first decide 61 ms after the last write's decide holds where it is
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    latch = release(rig, phase_ms=7)
+    index = len(rig.log)
+    released_ticks(rig, 1, gap_ms=54)
+    stop = arms(rig)[0]["stop"]
+    assert (states(rig)[0], stop["end"], stop["v0_max"]) == ("held", "gap", pytest.approx(4.0))
+    assert_left_at(rig.log[index - 1:], here(rig)[LEFT])
+    check_writes(rig, latch)
+    # b = 0: two ticks read the same clock: the second step is zero and the arm is still STOPPING
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    latch = release(rig)
+    released_ticks(rig, 1, gap_ms=13)
+    rig.tick()
+    assert states(rig)[0] == "stopping"
+    np.testing.assert_array_equal(rig.log[-1].pose, rig.log[-2].pose)
+    assert arms(rig)[0]["stop"]["first_zero_return_ns"] is None
+    released_ticks(rig, 8)
+    check_writes(rig, latch)
+    # the joint samples stopped: a stopping arm holds at once at its last command
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    release(rig)
+    released_ticks(rig, 1, gap_ms=13)
+    index = len(rig.log)
+    rig.sim.transport.latest_sample = lambda: None
+    rig.tick(TICK_MS)
+    stop = arms(rig)[0]["stop"]
+    assert (states(rig)[0], stop["end"], stop["held_ns"]) == ("held", "dropout", rig.clock.ns)
+    assert len(rig.log) == index  # nothing was written
+
+
+def test_slow_write_100ms_after_decide():
+    """The spec's sample: latched at 0, a step of 0.064 rad decided at 20 ms returns at 120 ms; the next decide
+    sees the 100 ms gap and holds where it is."""
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 3)
+    rig.advance(1)  # the release frame's capture is newer than the last one
+    latch = release(rig, phase_ms=0)
+    for k in range(1, 9):
+        if states(rig)[0] == "held":
+            break
+        if k == 1:
+            rig.delays_ms[len(rig.log)] = 100
+        rig.clock.ns = max(latch + k * TICK_MS * MS, rig.clock.ns)
+        rig.tick()
+    stop = arms(rig)[0]["stop"]
+    first = rig.log[rig.latched_at:]
+    assert first[0].decide_ns == latch + 20 * MS and first[0].return_ns == latch + 120 * MS
+    assert first[0].pose[17] - rig.log[rig.latched_at - 1].pose[17] == pytest.approx(0.8 * 4.0 * 0.020, abs=1e-6)
+    np.testing.assert_array_equal(first[1].pose, first[0].pose)
+    relative = {
+        name: (stop[f"{name}_ns"] - latch) / MS
+        for name in ("last_move_decide", "last_move_return", "held", "first_zero_return")
+    }
+    assert relative == {"last_move_decide": 20, "last_move_return": 120, "held": 120, "first_zero_return": 120}
+    assert (stop["end"], stop["max_return_ms"]) == ("gap", 100)
+    check_writes(rig, latch)
+
+
+# -- the two phases and holding
+
+
+def test_two_phases_use_only_the_adopted_frame():
+    # a stale near press cannot re-engage a HELD arm; the fresh far press that follows is REFUSED, nothing moves
+    rig, held = held_rig()
+    index = len(rig.log)
+    near = here(rig)
+    near[LEFT] += 0.05
+    far = here(rig)
+    far[LEFT] += 0.5
+    rig.advance(TICK_MS)
+    assert not frame(rig, near, clutch=(1, 1), seq=(1, 0), age_ms=150)
+    rig.tick()
+    assert states(rig)[0] == "held"
+    rig.advance(TICK_MS)
+    assert frame(rig, far, clutch=(1, 1), seq=(1, 0))
+    rig.tick()
+    assert states(rig)[0] == "refused" and status_counts(rig)["refusals"] == 1
+    released_ticks(rig, 3)
+    assert_left_at(rig.log[index:], held)
+    # a stale far press cannot refuse; the fresh near press after it re-engages
+    rig, held = held_rig()
+    rig.advance(TICK_MS)
+    assert not frame(rig, far, clutch=(1, 1), seq=(1, 0), age_ms=150)
+    rig.tick()
+    assert states(rig)[0] == "held"
+    rig.advance(TICK_MS)
+    assert frame(rig, near, clutch=(1, 1), seq=(1, 0))
+    rig.tick()
+    assert states(rig)[0] == "follow"
+    # phase (i) runs on every frame: a release frame with tracking lost (never adopted) latches on receipt
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    rig.advance(7)
+    latch = rig.clock.ns
+    assert not frame(rig, clutch=(0, 1), seq=(1, 0), tracking="LOST")
+    assert states(rig)[0] == "stopping" and arms(rig)[0]["stop"]["latch_ns"] == latch
+    # and so does a stale one
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    rig.advance(7)
+    latch = rig.clock.ns
+    assert not frame(rig, clutch=(0, 1), seq=(1, 0), age_ms=150)
+    assert states(rig)[0] == "stopping" and arms(rig)[0]["stop"]["latch_ns"] == latch
+
+
+@pytest.mark.parametrize("fence", ["tracking_loss", "watchdog"])
+def test_hold_writes_command_not_measurement(fence):
+    """§4.8: holding writes the command, not the measurement. The measured left arm sags 0.03 rad below the held
+    position (and the right arm 0.02 rad below its command): a hold re-reads the measured pose for the following
+    right arm, as today, but the HELD left arm keeps its held position."""
+    rig, held = held_rig()
+    if fence == "watchdog":
+        rig.advance(TICK_MS)
+        assert frame(rig, clutch=(0, 1), seq=(1, 0))
+        rig.tick()
+    index = len(rig.log)
+    measured = rig.sim.transport.position.copy()
+    measured[LEFT] -= 0.03
+    measured[RIGHT] -= 0.02
+    rig.sim.transport.position[:] = measured
+    if fence == "tracking_loss":
+        rig.advance(TICK_MS)
+        assert not frame(rig, clutch=(0, 1), seq=(1, 0), tracking="LOST")
+    else:
+        rig.tick(101)
+    assert len(rig.log) > index
+    assert_left_at(rig.log[index:], held)
+    np.testing.assert_allclose(rig.log[index].pose[RIGHT], measured[RIGHT])
+    released_ticks(rig, 3, frames=False)
+    assert_left_at(rig.log[index:], held)
+    # a STOPPING arm also steps on from its command, never from the measurement
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 3)
+    latch = release(rig)
+    released_ticks(rig, 1)
+    command = rig.log[-1].pose[LEFT].copy()
+    rig.sim.transport.position[LEFT] -= 0.03
+    rig.advance(5)
+    index = len(rig.log)
+    assert not frame(rig, clutch=(0, 1), seq=(1, 0), tracking="LOST")
+    np.testing.assert_array_equal(rig.log[index].pose[LEFT], command)
+    released_ticks(rig, 8)
+    assert states(rig)[0] == "held"
+    check_writes(rig, latch)
+
+
+def test_estop_during_stopping_ends_the_stop_dropped():
+    """An estop freezes everything at the measured pose (§4.4): the stop ends `dropped` there and the arm is
+    HELD at that pose, so the hold after the release does not jump back."""
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 3)
+    release(rig)
+    released_ticks(rig, 1)
+    rig.sim.transport.position[LEFT] -= 0.01
+    measured = rig.sim.transport.position[LEFT].copy()
+    rig.advance(5)
+    rig.sim.estop("operator")
+    stop = arms(rig)[0]["stop"]
+    assert (states(rig)[0], stop["end"], stop["held_ns"]) == ("held", "dropped", None)
+    np.testing.assert_array_equal(arms(rig)[0]["held"], measured)
+    index = len(rig.log)
+    for _ in range(3):
+        rig.tick(TICK_MS)
+    assert len(rig.log) == index  # nothing is sent while estopped
+    rig.sim.release("r1")
+    released_ticks(rig, 3)
+    assert_left_at(rig.log[index:], measured)
+
+
+# -- session identity (P3): boot, generation, scope
+
+
+def test_late_old_generation_frame_keeps_held():
+    """Same scope: after generation 6 started, a late engaged frame of generation 5 near the held position is
+    dropped before it touches anything; a press of generation 6 re-engages."""
+    rig, held = held_rig()
+    rig.advance(TICK_MS)
+    assert frame(rig, clutch=(0, 1), seq=(0, 0), gen=6)  # a new start: HELD stays HELD across generations
+    rig.tick()
+    right = arms(rig)[1]
+    assert states(rig) == ["held", "held"] and (right["stop"]["cause"], right["stop"]["end"]) == ("gen", "v0")
+    assert rig.status["release_session"] == {"boot": BOOT, "scope": "B", "gen": 6}
+    stale = status_counts(rig)["stale"]
+    index = len(rig.log)
+    near = here(rig)
+    near[LEFT] += 0.05
+    rig.advance(TICK_MS)
+    assert not frame(rig, near, clutch=(1, 1), seq=(1, 0), gen=5)
+    rig.tick()
+    assert states(rig)[0] == "held" and arms(rig)[0]["gen"] == 6
+    assert status_counts(rig)["stale"] == stale + 1
+    assert_left_at(rig.log[index:], held)
+    rig.advance(TICK_MS)
+    assert frame(rig, near, clutch=(1, 1), seq=(0, 0), gen=6)
+    rig.tick()
+    assert states(rig)[0] == "follow"
+
+
+def _late_scope_a(gen_a):
+    """Scope B (generation 5): the left arm is HELD. Then the first frame the bridge ever sees of scope A, engaged,
+    its target 0.5 rad away on every arm joint. Returns the rig, the held position, A's target and the index of
+    the first write after A's frame."""
+    rig, held = held_rig()
+    stale = status_counts(rig)["stale"]
+    old = here(rig)
+    old[ARMS] += 0.5
+    index = len(rig.log)
+    rig.advance(TICK_MS)
+    assert not frame(rig, old, clutch=(1, 1), seq=(0, 0), gen=gen_a, scope="A")
+    assert status_counts(rig)["stale"] == stale + 1
+    released_ticks(rig, 3)
+    released_ticks(rig, 8, frames=False)  # and the watchdog's hold after the frames stop
+    return rig, held, old, index
+
+
+@pytest.mark.parametrize("gen_a", [3, 5], ids=["older_gen", "same_gen"])
+def test_late_first_frame_of_old_scope_keeps_b_held(gen_a):
+    rig, held, _, index = _late_scope_a(gen_a)
+    assert rig.status["release_session"] == {"boot": BOOT, "scope": "B", "gen": 5}
+    assert rig.status["release_mode"] == "on" and states(rig)[0] == "held"
+    assert_left_at(rig.log[index:], held)
+
+
+def _new_scope_c(keys):
+    rig, held = held_rig()
+    target = here(rig)
+    target[LEFT] += 0.05
+    target[RIGHT] -= 0.03
+    rig.advance(TICK_MS)
+    assert frame(rig, target, gen=6, scope="C", **keys)
+    status = rig.status
+    for _ in range(3):
+        rig.tick()
+        rig.advance(TICK_MS)
+        assert frame(rig, target, gen=6, scope="C", **keys)
+    rig.tick()
+    return rig, status, target
+
+
+@pytest.mark.parametrize(("keys", "mode", "reason"), [
+    ({}, "on", None),
+    ({"clutch": ABSENT, "seq": ABSENT}, "legacy", "no_clutch_keys"),
+], ids=["on", "legacy"])
+def test_b_to_new_c_starts_new_session(keys, mode, reason):
+    """A larger generation with another scope is a new session: both arms INIT, the mode decided again from its
+    first frame; C's target is followed."""
+    rig, first, target = _new_scope_c(keys)
+    assert first["release_session"] == {"boot": BOOT, "scope": "C", "gen": 6}
+    assert (first["release_mode"], first["release_mode_reason"]) == (mode, reason)
+    assert [arm["state"] for arm in first["arms"]] == ["init", "init"]
+    assert [arm["stop"] for arm in first["arms"]] == [None, None]
+    assert first["limits"]["release_stops"] == 1  # B's stop is still counted
+    np.testing.assert_allclose(rig.log[-1].pose[ARMS], target[ARMS], atol=EPS)
+    if mode == "on":
+        assert states(rig) == ["follow", "follow"]
+
+
+def test_old_target_never_written():
+    for gen_a in (3, 5):
+        rig, _, old, index = _late_scope_a(gen_a)
+        rig.advance(TICK_MS)
+        target = here(rig)
+        target[ARMS] += 0.05
+        assert frame(rig, target, gen=6, scope="C")
+        for _ in range(4):
+            rig.tick(TICK_MS)
+            assert frame(rig, target, gen=6, scope="C")
+        rig.tick()
+        assert rig.status["release_session"]["scope"] == "C"
+        np.testing.assert_allclose(rig.log[-1].pose[ARMS], target[ARMS], atol=EPS)  # C's target is reached
+        for write in rig.log[index:]:
+            assert np.all(np.abs(write.pose[ARMS] - old[ARMS]) > 0.4), write  # A's never approached
+
+
+def test_foreign_boot_dropped():
+    """The first frame fixes forward_boot: another boot's frames, and frames with no identity at all, are dropped
+    before they touch anything and counted stale, whatever their generation or scope."""
+    rig = engaged(Rig())
+    index = len(rig.log)
+    far = here(rig)
+    far[ARMS] += 0.5
+    stale = status_counts(rig)["stale"]
+    for keys in (
+        {"boot": "boot-2"}, {"boot": "boot-2", "gen": 9, "scope": "Z"}, {"boot": "boot-2", "seq": (1, 1)},
+        {"boot": ABSENT, "gen": ABSENT, "scope": ABSENT},
+    ):
+        rig.advance(TICK_MS)
+        assert not frame(rig, far, **keys)
+        rig.advance(TICK_MS)
+        assert frame(rig)
+        rig.tick()
+    assert status_counts(rig)["stale"] == stale + 4
+    assert rig.status["release_session"] == {"boot": BOOT, "scope": "B", "gen": 5}
+    assert states(rig) == ["follow", "follow"]
+    for write in rig.log[index:]:
+        np.testing.assert_allclose(write.pose[ARMS], rig.log[index - 1].pose[ARMS], atol=EPS)
+
+
+def test_malformed_identity_is_dropped():
+    rig = engaged(Rig())
+    malformed = status_counts(rig)["malformed"]
+    for keys in ({"gen": "5"}, {"gen": True}, {"gen": -1}, {"scope": ABSENT}, {"boot": 7}, {"boot": ABSENT}):
+        rig.advance(TICK_MS)
+        assert not frame(rig, clutch=(0, 0), seq=(1, 1), **keys)
+    assert status_counts(rig)["malformed"] == malformed + 6
+    assert states(rig) == ["follow", "follow"]
+
+
+# -- status
+
+
+def test_status_release_fields():
+    rig = Rig()
+    status = rig.status
+    assert status["release_hold"] == {"version": 1, "decel_rad_s2": 40.0, "gap_ms": 60, "reengage_rad": 0.1}
+    assert (status["release_mode"], status["release_mode_reason"], status["arms"], status["release_session"]) == (
+        None, None, None, None,
+    )
+    assert status["limits"] == {
+        "release_stops": 0, "release_refusals": 0, "release_malformed": 0, "release_stale": 0,
+    }
+    # a frame of an old gate (no identity) decides a session the gate can never match
+    rig.advance(TICK_MS)
+    assert frame(rig, clutch=ABSENT, seq=ABSENT, gen=ABSENT, scope=ABSENT, boot=ABSENT)
+    status = rig.status
+    assert (status["release_mode"], status["release_mode_reason"], status["release_session"]) == (
+        "legacy", "no_clutch_keys", None,
+    )
+    # a pending session drops a frame with one xr key only, and stays pending
+    rig = Rig()
+    rig.advance(TICK_MS)
+    assert not frame(rig, seq=ABSENT)
+    status = rig.status
+    assert (status["release_mode"], status["release_mode_reason"]) == ("pending", "partial_clutch_keys")
+    assert status["release_session"] == {"boot": BOOT, "scope": "B", "gen": 5}
+    assert status["limits"]["release_malformed"] == 1
+    rig, held = held_rig()
+    status = rig.status
+    assert status["release_session"] == {"boot": BOOT, "scope": "B", "gen": 5}
+    left, right = status["arms"]
+    assert (left["state"], left["gen"], left["release_seq"], left["held"]) == ("held", 5, 1, list(held))
+    assert right == {"state": "follow", "gen": 5, "release_seq": 0, "held": None, "stop": None}
+    assert set(left["stop"]) == {
+        "session", "boot", "gen", "arm", "seq", "cause", "from_state", "latch_ns", "v0_max",
+        "last_move_decide_ns", "last_move_return_ns", "held_ns", "first_zero_return_ns", "end", "max_return_ms",
+        "mono_to_utc_ns",
+    }
+    assert status["limits"]["release_stops"] == 1
+    assert json.loads(json.dumps(status)) == status
+
+
+def _feed_action(bridge, metadata_keys, statuses, clock, target=None):
+    meta = {
+        **clock.action_meta(),
+        **{k: v for k, v in {
+            "clutch": [1, 1], "release_seq": [0, 0], "forward_gen": 5, "forward_scope": "B", "forward_boot": BOOT,
+        }.items()},
+        **metadata_keys,
+    }
+    value = pa.array(np.zeros(25, dtype=np.float32) if target is None else target, type=pa.float32())
+    g1_bridge.handle_input(
+        bridge, "action_joint", value, meta, pa=pa,
+        send_status=lambda status, force: statuses.append((status, force)), send_output=lambda *a, **k: None,
+    )
+
+
+def test_a_frame_that_changes_the_release_fields_sends_a_status_at_once():
+    clock = Clock()
+    bridge, statuses = g1_bridge.G1FakeSim(mono_ns=clock), []
+    bridge.tick()
+    clock.advance()
+    _feed_action(bridge, {}, statuses, clock)
+    assert statuses and statuses[-1][1] is True and statuses[-1][0]["release_mode"] == "on"
+    sent = len(statuses)
+    clock.advance()
+    _feed_action(bridge, {}, statuses, clock)  # nothing of the release fields changed
+    assert len(statuses) == sent
+    clock.advance()
+    _feed_action(bridge, {"forward_gen": 4}, statuses, clock)  # a counter alone never forces one
+    assert len(statuses) == sent and bridge.robot_status()["limits"]["release_stale"] == 1
+
+
+def test_a_stop_dropped_by_a_new_session_is_sent_once_before_it():
+    """A new scope while an arm decelerates: the stop ends `dropped` and that status goes out before the new
+    session's (as the driver does when a grant goes, R5)."""
+    clock = Clock()
+    bridge, statuses = g1_bridge.G1FakeSim(mono_ns=clock), []
+    bridge.tick()
+    target = np.zeros(25, dtype=np.float32)
+    for _ in range(3):
+        clock.advance()
+        target[17] += 0.08
+        _feed_action(bridge, {}, statuses, clock, target)
+        bridge.tick()
+    clock.advance(7)
+    _feed_action(bridge, {"clutch": [0, 1], "release_seq": [1, 0]}, statuses, clock, target)
+    assert statuses[-1][0]["arms"][0]["state"] == "stopping"
+    sent = len(statuses)
+    clock.advance(5)
+    _feed_action(bridge, {"forward_gen": 6, "forward_scope": "C"}, statuses, clock, target)
+    (dropped, force), (current, _) = statuses[sent:]
+    assert force and dropped["release_session"]["scope"] == "B"
+    assert dropped["arms"][0]["stop"]["end"] == "dropped" and dropped["arms"][0]["stop"]["held_ns"] is None
+    assert current["release_session"]["scope"] == "C" and [a["state"] for a in current["arms"]] == ["init"] * 2
+    assert current["limits"]["release_stops"] == dropped["limits"]["release_stops"] == 1

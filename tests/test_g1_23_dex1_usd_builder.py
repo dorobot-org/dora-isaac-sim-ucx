@@ -251,8 +251,12 @@ def test_dora_recording_flow_wires_frozen_ports():
     assert "--source mock" in xr["args"]
     for name in streams:
         assert recorder["inputs"][name.removeprefix("image_")] == f"isaac_g1/{name}"
+    assert "--action-definition gate_forwarded" in recorder["args"]
+    assert recorder["inputs"]["action_joint"] == "robot_gate/action_joint"
+    assert recorder["inputs"]["intent_joint"] == "xr_teleop/action_joint"
     for name in ("action_joint", "xr_pose_keypoints", "xr_gesture", "tracking_status"):
         assert name in xr["outputs"]
+    for name in ("xr_pose_keypoints", "xr_gesture", "tracking_status"):
         assert recorder["inputs"][name] == f"xr_teleop/{name}"
 
 

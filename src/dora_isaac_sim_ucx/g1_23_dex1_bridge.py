@@ -141,6 +141,7 @@ class G1IsaacBridge:
         self._gen_max: int | None = None
         self._release: ReleaseSession | None = None
         self._identified = False
+        self._retired_scope: str | None = None  # the scope an estop ended (P1-c)
         self._release_counts = {"stops": 0, "refusals": 0, "malformed": 0, "stale": 0}
         self._adopted = None
         self._arm_targets: list[np.ndarray | None] = [None, None]
@@ -259,10 +260,15 @@ class G1IsaacBridge:
             self._estopped = True
             self._estop_reason = reason
             release = self._release_on()
+            dropped = False
             for arm in () if release is None else release.arms:
                 if arm.state == STOPPING and arm.stop is not None and arm.stop.end is None:
                     arm.stop.end = "dropped"  # as the driver's estop drops its grant's stops
+                    dropped = True
             self._hold(preserve_preload=False, measure_release_arms=True)
+            if dropped:  # the dropped stop goes out once, before the estop's own status (R5)
+                self._dropped_status = self.robot_status()
+            self._retire_session()
 
     def release(self, release_id: str) -> None:
         """Clear the latch and hold. Motion resumes only on an action captured after this call.
@@ -355,12 +361,16 @@ class G1IsaacBridge:
             return False
         stamp = metadata.get("capture_monotonic_ns")
         now = self._clock()
+        if not self._well_formed(value, metadata):
+            # Never adopted, and it fixes no boot, starts no session and latches nothing; the followers freeze,
+            # as on any invalid frame today.
+            if self._target is not None:
+                self._hold()
+            return False
         identity = self._frame_identity(metadata)
-        if identity is None:
+        if identity is None or not self._phase_one(metadata, identity, now):
             return False
-        if self._well_formed(value, metadata) and not self._phase_one(metadata, identity, now):
-            return False
-        if type(stamp) is not int or not 0 <= now - stamp <= WATCHDOG_NS:
+        if not 0 <= now - stamp <= WATCHDOG_NS:
             if self._target is not None:
                 self._hold()
             return False
@@ -369,20 +379,11 @@ class G1IsaacBridge:
         if self._release_floor_ns is not None and stamp <= self._release_floor_ns:
             return False
         self._last_event_ns = stamp
-        try:
-            joint = np.asarray(value, dtype=np.float32)
-        except (TypeError, ValueError):
-            joint = np.empty(0)
-        if (
-            joint.shape != (len(JOINT_NAMES_25),)
-            or not np.isfinite(joint).all()
-            or metadata.get("tracking_state") != "OK"
-            or type(metadata.get("capture_utc_ns")) is not int
-            or not all(isinstance(metadata.get(key), str) for key in ("source_id", "calibration_id"))
-        ):
+        if metadata["tracking_state"] != "OK":
             if self._target is not None:
                 self._hold()
             return False
+        joint = np.asarray(value, dtype=np.float32)
 
         # Kept unclipped, as the driver keeps its adopted target: the joint limits are the write's guard, so a
         # stopping step past a limit is cut there and holds the arm (``limit``, R29).
@@ -413,16 +414,21 @@ class G1IsaacBridge:
 
     @staticmethod
     def _well_formed(value, metadata) -> bool:
-        """The frame rules phase (i) needs (the driver's ``_action_valid``): not tracking, age or order."""
+        """The driver's ``_action_valid`` (rnc1.py at f1323c0), checked before anything else: a non-empty
+        ``source_id``, a string ``calibration_id``, ``tracking_state`` OK, DEGRADED or LOST, int capture times
+        (bools are not), 25 values; and, as the bridge always required, finite ones. Not tracking, age or order."""
         try:
             joint = np.asarray(value, dtype=np.float32)
         except (TypeError, ValueError):
             return False
+        source = metadata.get("source_id")
         return (
-            joint.shape == (len(JOINT_NAMES_25),) and bool(np.isfinite(joint).all())
+            isinstance(source, str) and bool(source)
+            and isinstance(metadata.get("calibration_id"), str)
+            and metadata.get("tracking_state") in ("OK", "DEGRADED", "LOST")
             and type(metadata.get("capture_monotonic_ns")) is int
             and type(metadata.get("capture_utc_ns")) is int
-            and all(isinstance(metadata.get(key), str) for key in ("source_id", "calibration_id", "tracking_state"))
+            and joint.shape == (len(JOINT_NAMES_25),) and bool(np.isfinite(joint).all())
         )
 
     def _frame_identity(self, metadata) -> tuple | None:
@@ -448,9 +454,11 @@ class G1IsaacBridge:
         if self._forward_boot is not None and boot != self._forward_boot:
             self._release_counts["stale"] += 1
             return None
-        if self._identified and (
-            gen < self._gen_max or (gen == self._gen_max and scope != self._release.session)
-        ):
+        current = self._release.session if self._identified else None
+        if self._gen_max is not None and (gen < self._gen_max or (gen == self._gen_max and scope != current)):
+            self._release_counts["stale"] += 1
+            return None
+        if scope == self._retired_scope:  # an estop ended it: only a new Enable (a new scope) drives again
             self._release_counts["stale"] += 1
             return None
         return boot, scope, gen
@@ -474,10 +482,9 @@ class G1IsaacBridge:
         change clears its pending action): until a frame of the new one is adopted nothing follows, and a pending
         session's arms stay where they were written last.
 
-        v0: the write before the change is no step base, so a latch before the next write has v0 = 0. Unlike the
-        driver's ``_forget_writes``, which also forgets the last write so that the first write after it is no step
-        either, here the first write of the new session already gives a real v0 (from the old session's last
-        command): a one-write difference."""
+        v0: as the driver's ``_forget_writes``, the last two writes are forgotten, so neither a latch before the new
+        session's first write nor one right after it takes a v0 from the old session's motion; the time base (the
+        last write's decide and return) stays, so the follow and the law still count time from it."""
         old = self._release
         if old is not None:
             dropped = False
@@ -495,7 +502,25 @@ class G1IsaacBridge:
         self._adopted = None
         self._target = None
         self._last_action_ns = None
-        self._prev_written = None
+        self._written = self._prev_written = None
+
+    def _retire_session(self) -> None:
+        """An estop ends the session, as the driver's estop drops its grant (the caller ended its stops). Its
+        counts carry on; an identified session's scope is retired, so its later frames are dropped as stale
+        whatever their generation, and only a new scope starts a session again. Without identity the next frame
+        starts a new session (frames captured before the release are dropped by the release floor, as today)."""
+        old = self._release
+        if old is None:
+            return
+        for name in self._release_counts:
+            self._release_counts[name] += getattr(old, name)
+        if self._identified:
+            self._retired_scope = old.session
+        self._release = None
+        self._identified = False
+        self._arm_targets = [None, None]
+        self._adopted = None
+        self._written = self._prev_written = None
 
     def _arm_v0(self, index: int, now_ns: int) -> np.ndarray:
         """v0 of arm ``index`` at a latch at ``now_ns`` (§4.3): the last write's step of its five joints over that
@@ -747,12 +772,21 @@ def _payload_json_field(pa, value, key, default=None):
     return field if isinstance(field, str) and field else default
 
 
+def _send_dropped(bridge, send_status) -> bool:
+    """Send, once and forced, the status of a session that ended while an arm was stopping (R5)."""
+    dropped = bridge.take_dropped_status()
+    if dropped is not None:
+        send_status(dropped, True)
+    return dropped is not None
+
+
 def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output):
     """Apply one dora INPUT event to `bridge`, publishing status and sensor outputs."""
     if port == "estop":
         bridge.estop(
             _payload_json_field(pa, value, "reason", "estop"), _payload_json_field(pa, value, "id"),
         )
+        _send_dropped(bridge, send_status)
         send_status(bridge.robot_status(), True)
     elif port == "release":
         release_id = _payload_json_field(pa, value, "id")
@@ -766,15 +800,15 @@ def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output)
             bridge.xr_gesture(value.to_numpy(zero_copy_only=False).tobytes())
         elif len(value) == 1:
             bridge.xr_gesture(value[0].as_py())
+        if _send_dropped(bridge, send_status):  # the gesture's estop dropped a stop
+            send_status(bridge.robot_status(), True)
     elif port == "action_joint":
         # A frame that changed the release session or an arm (a latch on receipt) is published at once (§4.2);
         # a stop its new session dropped goes out first (R5).
         before = json.dumps(bridge.release_fields(), sort_keys=True)
         bridge.action_joint(value, metadata)
-        dropped = bridge.take_dropped_status()
-        if dropped is not None:
-            send_status(dropped, True)
-        if dropped is not None or json.dumps(bridge.release_fields(), sort_keys=True) != before:
+        dropped = _send_dropped(bridge, send_status)
+        if dropped or json.dumps(bridge.release_fields(), sort_keys=True) != before:
             send_status(bridge.robot_status(), True)
     elif port == "tick":
         try:

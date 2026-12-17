@@ -1266,18 +1266,29 @@ def test_hold_writes_command_not_measurement(fence):
 
 
 def test_estop_during_stopping_ends_the_stop_dropped():
-    """An estop freezes everything at the measured pose (§4.4): the stop ends `dropped` there and the arm is
-    HELD at that pose, so the hold after the release does not jump back."""
+    """An estop freezes everything at the measured pose (§4.4) and retires the scope, as the driver's estop drops
+    its grant: the stop ends `dropped` there and that status goes out once, before the estop's own; the scope's
+    later frames never drive the arm again."""
     rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 3)
     release(rig)
     released_ticks(rig, 1)
     rig.sim.transport.position[LEFT] -= 0.01
     measured = rig.sim.transport.position[LEFT].copy()
     rig.advance(5)
-    rig.sim.estop("operator")
-    stop = arms(rig)[0]["stop"]
-    assert (states(rig)[0], stop["end"], stop["held_ns"]) == ("held", "dropped", None)
-    np.testing.assert_array_equal(arms(rig)[0]["held"], measured)
+    statuses = []
+    g1_bridge.handle_input(
+        rig.sim, "estop", pa.array(['{"reason": "operator"}']), {}, pa=pa,
+        send_status=lambda status, force: statuses.append((status, force)), send_output=lambda *a, **k: None,
+    )
+    (dropped, forced), (current, _) = statuses
+    stop = dropped["arms"][0]["stop"]
+    assert forced and dropped["release_session"] == {"boot": BOOT, "scope": "B", "gen": 5}
+    assert (dropped["arms"][0]["state"], stop["end"], stop["held_ns"]) == ("held", "dropped", None)
+    np.testing.assert_array_equal(dropped["arms"][0]["held"], measured)
+    assert (current["state"], current["release_mode"], current["release_session"], current["arms"]) == (
+        "ESTOPPED", None, None, None,
+    )
+    assert current["limits"]["release_stops"] == 1
     index = len(rig.log)
     for _ in range(3):
         rig.tick(TICK_MS)
@@ -1285,6 +1296,160 @@ def test_estop_during_stopping_ends_the_stop_dropped():
     rig.sim.release("r1")
     released_ticks(rig, 3)
     assert_left_at(rig.log[index:], measured)
+
+
+def test_estop_retires_the_scope():
+    """After an estop and its release, no frame of the scope it stopped drives an arm, whatever its generation;
+    a new Enable (a new scope) takes over and is followed."""
+    rig = engaged(Rig())
+    rig.sim.estop("operator")
+    assert (rig.status["release_mode"], rig.status["release_session"]) == (None, None)
+    rig.advance(TICK_MS)
+    rig.sim.release("r1")
+    start = here(rig)
+    old = start.copy()
+    old[ARMS] += 0.4
+    stale = status_counts(rig)["stale"]
+    for gen in (5, 6):
+        rig.advance(TICK_MS)
+        assert not frame(rig, old, gen=gen)
+        rig.tick()
+    assert status_counts(rig)["stale"] == stale + 2
+    for write in rig.log:
+        assert np.all(np.abs(write.pose[ARMS] - old[ARMS]) > 0.3)
+    np.testing.assert_array_equal(rig.sim.transport.command[ARMS], start[ARMS])
+    new = start.copy()
+    new[ARMS] += 0.1
+    rig.advance(TICK_MS)
+    assert frame(rig, new, gen=7, scope="C")
+    for _ in range(3):
+        rig.tick()
+        rig.advance(TICK_MS)
+        assert frame(rig, new, gen=7, scope="C")
+    rig.tick()
+    assert rig.status["release_session"] == {"boot": BOOT, "scope": "C", "gen": 7}
+    assert states(rig) == ["follow", "follow"]
+    np.testing.assert_allclose(rig.log[-1].pose[ARMS], new[ARMS], atol=EPS)
+
+
+def test_estop_ends_a_session_without_identity_too():
+    """Frames without the gate's identity (an old gate): an estop ends that session as well. After the release a
+    frame captured before it is never adopted (the release floor, as today; with no identity it is not told apart
+    from a new one, so phase (i) may decide the new session on it, as on any such frame), and later ones follow."""
+    keys = {"clutch": ABSENT, "seq": ABSENT, "gen": ABSENT, "scope": ABSENT, "boot": ABSENT}
+    rig = Rig()
+    rig.advance(TICK_MS)
+    assert frame(rig, **keys)
+    rig.tick()
+    assert rig.status["release_mode"] == "legacy"
+    rig.sim.estop()
+    assert rig.status["release_mode"] is None
+    rig.advance(TICK_MS)
+    before = rig.clock.ns - 1
+    rig.sim.release("r1")
+    target = here(rig)
+    target[ARMS] += 0.1
+    rig.last_capture = -1
+    rig.advance(1)
+    index = len(rig.log)
+    assert not rig.sim.action_joint(np.asarray(target, dtype=np.float32), {
+        **Clock.action_meta(rig.clock), "capture_monotonic_ns": before,
+    })
+    rig.tick()
+    assert rig.status["state"] == "HOLDING"  # never adopted: nothing follows it
+    for write in rig.log[index - 1:]:
+        np.testing.assert_array_equal(write.pose[ARMS], rig.log[index - 1].pose[ARMS])
+    for _ in range(3):
+        rig.advance(TICK_MS)
+        assert frame(rig, target, **keys)
+        rig.tick()
+    assert (rig.status["release_mode"], rig.status["release_mode_reason"]) == ("legacy", "no_clutch_keys")
+    np.testing.assert_allclose(rig.log[-1].pose[ARMS], target[ARMS], atol=EPS)
+
+
+def test_release_right_after_a_new_sessions_first_write_has_no_v0():
+    """The driver forgets the last two writes when a grant changes, so the first write of a new session is no
+    step for v0: a release right after it holds where it is. From the session's second write on, v0 is real."""
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    rig.advance(TICK_MS)
+    target = here(rig)
+    target[17] += 0.6
+    assert frame(rig, target, gen=6, scope="C")
+    rig.tick()  # C's first write: the left arm steps 0.08 toward its target
+    assert rig.log[-1].pose[17] - rig.log[-2].pose[17] == pytest.approx(0.08)
+    release(rig, phase_ms=5, gen=6, scope="C")
+    released_ticks(rig, 5, gen=6, scope="C")
+    stop = arms(rig)[0]["stop"]
+    assert (states(rig)[0], stop["end"], stop["v0_max"]) == ("held", "v0", 0.0)
+    assert_left_at(rig.log[rig.latched_at:], rig.log[rig.latched_at - 1].pose[LEFT])
+    # the second write of a session is a step: v0 = 4 rad/s
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 2)
+    for _ in range(2):
+        rig.advance(TICK_MS)
+        target = here(rig)
+        target[17] += 0.6
+        assert frame(rig, target, gen=6, scope="C")
+        rig.tick()
+    latch = release(rig, phase_ms=5, gen=6, scope="C")
+    released_ticks(rig, 8, gen=6, scope="C")
+    assert arms(rig)[0]["stop"]["v0_max"] == pytest.approx(4.0)
+    check_writes(rig, latch)
+
+
+_INVALID = {
+    "empty_source": {"source_id": ""},
+    "no_source": {"source_id": ABSENT},
+    "calibration_not_str": {"calibration_id": 3},
+    "tracking_bogus": {"tracking_state": "bogus"},
+    "utc_not_int": {"capture_utc_ns": "now"},
+    "monotonic_bool": {"capture_monotonic_ns": True},
+}
+
+
+def _invalid_frame(rig, target, change, **keys):
+    """A frame like ``frame``'s whose metadata breaks one of the driver's ``_action_valid`` rules."""
+    if rig.clock.ns <= rig.last_capture:
+        rig.advance(1)
+    metadata = {
+        "source_id": "test_xr", "calibration_id": "test", "tracking_state": "OK",
+        "capture_monotonic_ns": rig.clock.ns, "capture_utc_ns": rig.clock.ns + 1_700_000_000_000_000_000,
+        "clutch": [1, 1], "release_seq": [0, 0], "forward_gen": 5, "forward_scope": "B", "forward_boot": BOOT,
+        **keys,
+    }
+    for name, value in change.items():
+        if value is ABSENT:
+            metadata.pop(name)
+        else:
+            metadata[name] = value
+    return rig.sim.action_joint(np.asarray(target, dtype=np.float32), metadata)
+
+
+@pytest.mark.parametrize("change", _INVALID.values(), ids=_INVALID.keys())
+def test_malformed_frame_commits_nothing(change):
+    """The driver's ``_action_valid`` rules come first: a frame that breaks one is never adopted, and it fixes no
+    boot, starts no session and latches nothing."""
+    rig = engaged(Rig())
+    start = here(rig)
+    far = start.copy()
+    far[LEFT] += 0.4
+    rig.advance(TICK_MS)
+    assert not _invalid_frame(rig, far, change)
+    assert not _invalid_frame(rig, far, change, clutch=[0, 0], release_seq=[1, 1])  # no latch either
+    rig.tick()
+    assert states(rig) == ["follow", "follow"]
+    np.testing.assert_array_equal(rig.sim.transport.command[LEFT], start[LEFT])
+    # a new bridge: the invalid first frame of another boot fixes nothing; the legal first frame then starts B
+    rig = Rig()
+    rig.advance(TICK_MS)
+    assert not _invalid_frame(rig, here(rig), change, forward_boot="badboot", forward_scope="bad")
+    status = rig.status
+    assert (status["release_mode"], status["release_session"]) == (None, None)
+    assert set(status["limits"].values()) == {0}
+    rig.advance(TICK_MS)
+    assert frame(rig)
+    status = rig.status
+    assert status["release_session"] == {"boot": BOOT, "scope": "B", "gen": 5} and status["release_mode"] == "on"
+    assert set(status["limits"].values()) == {0}
 
 
 # -- session identity (P3): boot, generation, scope

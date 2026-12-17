@@ -122,6 +122,7 @@ nodes:
       tracking_status: xr_teleop/tracking_status
       gate_status: robot_gate/gate_status
       xr_controls: xr_teleop/xr_controls
+      robot_status: isaac_g1/robot_status
     outputs:
       - calibrate_xr_cmd
       - recorder_status

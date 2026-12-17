@@ -176,6 +176,7 @@ def _declared_diff(df):
             node["outputs"] = [o for o in node["outputs"] if o != "xr_controls"]
         if node["id"] == "recorder":
             node["inputs"].pop("xr_controls", None)
+            node["inputs"].pop("robot_status", None)  # plan ruling P8: the bridge's release session and stops
             node["outputs"] = [o for o in node["outputs"] if o != "recorder_status"]
     return df
 
@@ -219,3 +220,10 @@ def test_controllers_dataflow_names_camera_inputs_as_xr_teleop_reads_them():
         "left_wrist_rgb": "isaac_g1/image_left_wrist_rgb",
         "right_wrist_rgb": "isaac_g1/image_right_wrist_rgb",
     }
+
+
+def test_controllers_dataflow_records_robot_status():
+    """Plan ruling P8: the recorder keeps the Isaac bridge's release mode, session and stop records."""
+    nodes = _nodes(CONTROLLERS)
+    assert nodes["recorder"]["inputs"]["robot_status"] == "isaac_g1/robot_status"
+    assert "robot_status" in nodes["isaac_g1"]["outputs"]

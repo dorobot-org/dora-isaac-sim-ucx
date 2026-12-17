@@ -1,5 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dora streaming bridge for the fixed-base G1-23 and two Dex1-1 grippers."""
+"""Dora streaming bridge for the fixed-base G1-23 and two Dex1-1 grippers.
+
+Following is limited by time: each step moves a joint at most 4 rad/s x min(dt, 20 ms), dt since the last
+``set_command``, so a faster tick does not move it faster.
+
+Stop on Grip release (design stop-on-release r4 + r4.1 + r4.2, §4.8) runs the driver's own module,
+:mod:`dora_isaac_sim_ucx.release_stop`, a byte-identical copy that is never edited here; everything Isaac needs is
+adapted in this bridge. Without a grant, the session is identified by the gate's forwarding keys (plan ruling P3):
+the first frame that carries a ``forward_boot`` fixes it and every frame of another boot is dropped (a gate restart
+needs a bridge restart). A frame is then ordered by its ``forward_gen`` against the largest one seen: older, or as
+old but of another ``forward_scope``, is dropped whole and counted ``release_stale``; larger with the same scope is
+a generation switch inside the session; larger with another scope is a new session (``ReleaseSession(scope,
+boot)``: each arm INIT, the mode pending), whose scope is the session (R14). Dropped frames touch nothing.
+
+Phase (i) runs on receipt of every frame of the session, whatever its tracking, age or order; phase (ii) at the
+tick, on the one frame the bridge adopted since the last tick. A released arm decelerates under the driver's law
+(T_L read on receipt, T_d at the tick's start, T_r after ``set_command`` returns) and then holds its stopped
+command: every hold writes the command of a STOPPING, HELD or REFUSED arm, never its measurement. As in the driver,
+an arm the guard (here only the joint limits) changes while it stops holds whole at the guard's output (R29).
+"""
 
 from __future__ import annotations
 
@@ -14,6 +33,10 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from dora_isaac_sim_ucx import release_stop as _rs
+from dora_isaac_sim_ucx.release_stop import (
+    ARM_JOINTS, FOLLOW, HELD, INIT, REFUSED, STOPPING, ReleaseSession,
+)
 from dora_isaac_sim_ucx.transport import CameraFrame, ImuSample, JointSample, UcxTransport
 from dora_isaac_sim_ucx.wire_codec import fnv1a_32
 
@@ -51,8 +74,14 @@ JOINT_NAMES_25 = (
 CAMERA_NAMES = ("head_rgb", "left_wrist_rgb", "right_wrist_rgb")
 CAMERA_TAGS = {name: fnv1a_32(f"isaac.Image.{name}") for name in CAMERA_NAMES}
 WATCHDOG_NS = 100_000_000
-MAX_DELTA = 0.08
+MAX_RATE_RAD_S = 4.0  # following moves a joint at most this fast (design §4.8)
+STEP_CAP_NS = 20_000_000  # one step spends at most this much of the time since the last set_command
+MAX_DELTA = MAX_RATE_RAD_S * STEP_CAP_NS / 1e9  # 0.08 rad: the most one step moves a joint
 STATUS_PERIOD_NS = 200_000_000
+_RELEASE_HELD = (STOPPING, HELD, REFUSED)  # an arm that writes its own command, not the target or measurement
+_GUARD_CHANGED_RAD = 1e-6
+_ABSENT = object()
+_INT_END = 2**63
 log = logging.getLogger(__name__)
 
 
@@ -81,7 +110,6 @@ class G1IsaacBridge:
         self.transport = transport
         self.source_id = source_id
         self._clock = mono_ns
-        self._utc_offset = utc_ns() - mono_ns()
         self._producer_wall_time = producer_wall_time
         self._wire_names = tuple(self.config["ucx_joint_names"])
         self._physx_dof_names = tuple(physx_dof_names) if physx_dof_names is not None else self._wire_names
@@ -104,6 +132,26 @@ class G1IsaacBridge:
         self._release_floor_ns = None
         self._utc_ns = utc_ns
         self._seen: dict[str, int] = {}
+        # Stop on Grip release: the boot fixed by the first identified frame, the largest forward_gen let through,
+        # the session (None before any frame), whether it has the gate's identity, the counts of sessions already
+        # replaced and of frames dropped before any session saw them, the adopted frame's clutch, keys and target
+        # for phase (ii), each arm's last followed target, and a replaced session's status still to send (R5).
+        self._forward_boot: str | None = None
+        self._gen_max: int | None = None
+        self._release: ReleaseSession | None = None
+        self._identified = False
+        self._retired_scope: str | None = None  # the scope an estop ended (P1-c)
+        self._release_counts = {"stops": 0, "refusals": 0, "malformed": 0, "stale": 0}
+        self._adopted = None
+        self._arm_targets: list[np.ndarray | None] = [None, None]
+        self._dropped_status: dict | None = None
+        # The last write's decide and return times, command and budget, and the command before it (§4.3): the
+        # follow budget, the law's T_d' and T_r', and v0.
+        self._last_decide_ns: int | None = None
+        self._last_write_ns: int | None = None
+        self._written: np.ndarray | None = None
+        self._prev_written: np.ndarray | None = None
+        self._last_budget_ns = 0
 
     def _ordered_position(self, sample: JointSample) -> np.ndarray:
         names = sample.names or self._physx_dof_names
@@ -125,10 +173,43 @@ class G1IsaacBridge:
         closure = np.clip((self._open - fingers) / self._stroke, 0, 1)
         return np.concatenate((wire[:BODY_COUNT], closure))
 
-    def _send(self, wire: np.ndarray) -> None:
+    def _send(self, wire: np.ndarray, decide_ns: int, *, step: bool = True) -> None:
+        """Write ``wire`` (``self._command`` already holds it), decided at ``decide_ns``. ``step``: it is a
+        commanded step from the last write, so it can give v0; a hold re-read from the measurement is not."""
         self.transport.set_command(wire[self._send_order])
+        self._wrote(decide_ns, step)
 
-    def _hold_position(self, sample: JointSample, *, preserve_preload=False) -> None:
+    def _wrote(self, decide_ns: int, step: bool) -> None:
+        """The write returned: its times, command and budget, and each released arm's stop record (§4.3)."""
+        written_ns = self._clock()
+        self._last_budget_ns = self._budget_ns(decide_ns)
+        prev, self._written = self._written, self._command.copy()
+        self._prev_written = prev if step else None
+        self._last_decide_ns, self._last_write_ns = decide_ns, written_ns
+        release = self._release_on()
+        if release is None:
+            return
+        for index, arm in enumerate(release.arms):
+            stop = arm.stop
+            if stop is None or arm.state not in _RELEASE_HELD:
+                continue
+            joints = ARM_JOINTS[index]
+            moved = prev is not None and bool(np.any(self._written[joints] != prev[joints]))
+            stop.record_write(decide_ns, written_ns, moved, end_reached=stop.held_ns == decide_ns)
+
+    def _budget_ns(self, now_ns: int) -> int:
+        """The time a step decided at ``now_ns`` may spend: since the last write returned, at most 20 ms."""
+        if self._last_write_ns is None:
+            return STEP_CAP_NS
+        return min(max(now_ns - self._last_write_ns, 0), STEP_CAP_NS)
+
+    def _hold_position(
+        self, sample: JointSample, *, preserve_preload=False, decide_ns=None, measure_release_arms=False, send=True,
+    ) -> np.ndarray:
+        """Write the measured pose (legs at the stance) and return the wire. A STOPPING, HELD or REFUSED arm keeps
+        its command (§4.8), unless ``measure_release_arms`` (an estop freezes everything at the measured pose).
+        Without ``send`` the caller writes it."""
+        decide_ns = self._clock() if decide_ns is None else decide_ns
         wire = self._ordered_position(sample)
         if self._stance is None:
             self._stance = wire[:LEG_COUNT].copy()
@@ -141,15 +222,30 @@ class G1IsaacBridge:
             # a closing drive error to maintain contact with the object.
             blocked = (np.abs(jaw_speed) < 0.001) & (jaws - jaw_target > 0.0005)
             jaws[blocked] = jaw_target[blocked]
+        if self._command is not None and not measure_release_arms:
+            for joints in self._release_held_joints():
+                wire[joints] = self._command[joints]
         self._command = self._decode_position(wire)
-        self._send(wire)
+        if send:
+            self._send(wire, decide_ns, step=False)
+        return wire
 
-    def _hold(self, *, preserve_preload=True) -> None:
+    def _hold(
+        self, *, preserve_preload=True, decide_ns=None, measure_release_arms=False, sample=None, send=True,
+    ) -> np.ndarray | None:
         self._target = None
         self._last_action_ns = None
-        sample = self.transport.latest_sample()
+        self._adopted = None
+        sample = self.transport.latest_sample() if sample is None else sample
+        wire = None
         if sample is not None:
-            self._hold_position(sample, preserve_preload=preserve_preload)
+            wire = self._hold_position(
+                sample, preserve_preload=preserve_preload, decide_ns=decide_ns,
+                measure_release_arms=measure_release_arms, send=send,
+            )
+        if measure_release_arms:
+            self._hold_release_arms_here()
+        return wire
 
     def estop(self, reason: str = "estop", estop_id: str | None = None) -> None:
         """Latch a position brake until `release`.
@@ -162,7 +258,16 @@ class G1IsaacBridge:
         if not self._estopped:
             self._estopped = True
             self._estop_reason = reason
-            self._hold(preserve_preload=False)
+            release = self._release_on()
+            dropped = False
+            for arm in () if release is None else release.arms:
+                if arm.state == STOPPING and arm.stop is not None and arm.stop.end is None:
+                    arm.stop.end = "dropped"  # as the driver's estop drops its grant's stops
+                    dropped = True
+            self._hold(preserve_preload=False, measure_release_arms=True)
+            if dropped:  # the dropped stop goes out once, before the estop's own status (R5)
+                self._dropped_status = self.robot_status()
+            self._retire_session()
 
     def release(self, release_id: str) -> None:
         """Clear the latch and hold. Motion resumes only on an action captured after this call.
@@ -177,7 +282,7 @@ class G1IsaacBridge:
         self._estop_id = None
         # Drop actions buffered before the release (strictly later stamps only).
         self._release_floor_ns = self._clock()
-        self._hold(preserve_preload=False)
+        self._hold(preserve_preload=False, measure_release_arms=True)
 
     def robot_status(self) -> dict:
         fault = self.transport.fault_reason() or None
@@ -189,10 +294,60 @@ class G1IsaacBridge:
             state = "RUNNING"
         else:
             state = "HOLDING"
+        release = self._release
         return {
             "state": state, "estop_reason": self._estop_reason, "estop_id": self._estop_id,
             "release_id": self._release_id, "fault": fault, "ts_ns": self._utc_ns(),
+            **self.release_fields(),
+            "limits": {
+                f"release_{name}": total + (0 if release is None else getattr(release, name))
+                for name, total in self._release_counts.items()
+            },
         }
+
+    def release_fields(self) -> dict:
+        """§4.1/§4.2/§4.8: the capability, the session's mode and reason, its two arms ``[left, right]`` and its
+        identity ``{"boot", "scope", "gen"}``, which the gate matches (null without a session, or for a session of
+        frames that carried no identity)."""
+        release = self._release
+        if release is None:
+            return {
+                "release_hold": dict(_rs.CAPABILITY), "release_mode": None, "release_mode_reason": None,
+                "arms": None, "release_session": None,
+            }
+        return {
+            "release_hold": dict(_rs.CAPABILITY), "release_mode": release.mode,
+            "release_mode_reason": release.reason, "arms": self._arms_view(release),
+            "release_session": (
+                {"boot": release.boot, "scope": release.session, "gen": self._gen_max} if self._identified else None
+            ),
+        }
+
+    def _utc_offset(self) -> int:
+        """UTC minus monotonic, read now: for each status and each frame, as the driver's rnc1.py reads
+        ``mono_to_utc_ns`` for each status (final review M7), so a slewed wall clock moves both alike."""
+        return self._utc_ns() - self._clock()
+
+    def release_key(self) -> str:
+        """What of the release fields forces a status: everything but the stops' clock offset, which moves with
+        every reading of the two clocks (the driver's ``_release_key``)."""
+        return json.dumps(_without_clock_offset(self.release_fields()), sort_keys=True)
+
+    def _arms_view(self, release: ReleaseSession) -> list[dict]:
+        mono_to_utc_ns = self._utc_offset()
+        return [
+            {
+                "state": arm.state, "gen": arm.key[0], "release_seq": arm.key[1],
+                "held": None if arm.held is None else [float(value) for value in arm.held],
+                "stop": None if arm.stop is None else arm.stop.as_status(mono_to_utc_ns),
+            }
+            for arm in release.arms
+        ]
+
+    def take_dropped_status(self) -> dict | None:
+        """The status of a session replaced while an arm was stopping, to be sent once before the new one (R5)."""
+        status, self._dropped_status = self._dropped_status, None
+        return status
 
     def xr_gesture(self, value) -> bool:
         """Latch the brake on the frozen XR stop gesture."""
@@ -207,12 +362,37 @@ class G1IsaacBridge:
         return False
 
     def action_joint(self, value, metadata) -> bool:
-        """Accept a fresh OK tracking frame. Freeze on invalid or lost tracking."""
+        """Accept a fresh OK tracking frame. Freeze on invalid or lost tracking.
+
+        In this order: a frame whose identity is known stale (another boot, an older generation, another scope of
+        the same generation, a retired scope) is dropped first, whatever its content, and touches nothing; then an
+        invalid frame (the driver's ``_action_valid``) freezes the followers and commits nothing; then a frame
+        with a malformed identity is dropped; every other frame goes through phase (i), which may only stop an
+        arm and may drop it too, before today's adoption checks."""
         if self._estopped:
             return False
         stamp = metadata.get("capture_monotonic_ns")
         now = self._clock()
-        if type(stamp) is not int or not 0 <= now - stamp <= WATCHDOG_NS:
+        kind, identity = self._classify_identity(metadata)
+        if kind == "stale":
+            # Known stale by its identity alone (R61): dropped before its content is judged, so even a malformed
+            # one never holds the current session's arms. No write, no state change.
+            self._release_counts["stale"] += 1
+            return False
+        if not self._well_formed(value, metadata):
+            # Never adopted, and it fixes no boot, starts no session and latches nothing; the followers freeze,
+            # as on any invalid frame today.
+            if self._target is not None:
+                self._hold()
+            return False
+        if kind == "malformed":
+            self._release_counts["malformed"] += 1
+            if self._release is not None and self._release.mode == "pending":
+                self._release.reason = "malformed"  # §4.1: the reason records the latest drop
+            return False
+        if not self._phase_one(metadata, identity, now):
+            return False
+        if not 0 <= now - stamp <= WATCHDOG_NS:
             if self._target is not None:
                 self._hold()
             return False
@@ -221,47 +401,256 @@ class G1IsaacBridge:
         if self._release_floor_ns is not None and stamp <= self._release_floor_ns:
             return False
         self._last_event_ns = stamp
-        try:
-            joint = np.asarray(value, dtype=np.float32)
-        except (TypeError, ValueError):
-            joint = np.empty(0)
-        if (
-            joint.shape != (len(JOINT_NAMES_25),)
-            or not np.isfinite(joint).all()
-            or metadata.get("tracking_state") != "OK"
-            or type(metadata.get("capture_utc_ns")) is not int
-            or not all(isinstance(metadata.get(key), str) for key in ("source_id", "calibration_id"))
-        ):
+        if metadata["tracking_state"] != "OK":
             if self._target is not None:
                 self._hold()
             return False
+        joint = np.asarray(value, dtype=np.float32)
 
-        self._target = np.clip(joint, self._bounds[:, 0], self._bounds[:, 1])
+        # Kept unclipped, as the driver keeps its adopted target: the joint limits are the write's guard, so a
+        # stopping step past a limit is cut there and holds the arm (``limit``, R29).
+        self._target = joint
         self._last_action_ns = stamp
+        release = self._release_on()
+        if release is not None:  # phase (ii) uses these at the tick, not the metadata (R1)
+            gen, seq = metadata["forward_gen"], metadata["release_seq"]
+            self._adopted = (
+                (int(metadata["clutch"][0]), int(metadata["clutch"][1])),
+                ((gen, int(seq[0])), (gen, int(seq[1]))),
+                self._target,
+            )
         return True
 
-    def _move(self, state: JointSample) -> None:
-        if self._command is None:
-            self._hold_position(state)
-        if self._target is None:
-            return
+    # -- stop on Grip release --------------------------------------------------------------------------
 
-        self._command[LEG_COUNT:] += np.clip(
-            self._target[LEG_COUNT:] - self._command[LEG_COUNT:], -MAX_DELTA, MAX_DELTA,
+    def _release_on(self) -> ReleaseSession | None:
+        """The session if it is `on`; a `legacy` or `pending` one changes nothing (today's behaviour)."""
+        release = self._release
+        return release if release is not None and release.mode == "on" else None
+
+    def _release_held_joints(self) -> list[slice]:
+        release = self._release_on()
+        if release is None:
+            return []
+        return [ARM_JOINTS[index] for index, arm in enumerate(release.arms) if arm.state in _RELEASE_HELD]
+
+    @staticmethod
+    def _well_formed(value, metadata) -> bool:
+        """The driver's ``_action_valid`` (rnc1.py at f1323c0), checked before anything else: a non-empty
+        ``source_id``, a string ``calibration_id``, ``tracking_state`` OK, DEGRADED or LOST, int capture times
+        (bools are not), 25 values; and, as the bridge always required, finite ones. Not tracking, age or order."""
+        try:
+            joint = np.asarray(value, dtype=np.float32)
+        except (TypeError, ValueError):
+            return False
+        source = metadata.get("source_id")
+        return (
+            isinstance(source, str) and bool(source)
+            and isinstance(metadata.get("calibration_id"), str)
+            and metadata.get("tracking_state") in ("OK", "DEGRADED", "LOST")
+            and type(metadata.get("capture_monotonic_ns")) is int
+            and type(metadata.get("capture_utc_ns")) is int
+            and joint.shape == (len(JOINT_NAMES_25),) and bool(np.isfinite(joint).all())
         )
+
+    def _classify_identity(self, metadata) -> tuple[str, tuple]:
+        """The frame's identity from its gate keys alone, read defensively and without side effects (P3, R61):
+
+        - ``("stale", ())``: known stale. Another boot (or no identity once a boot is fixed), an older generation,
+          the same generation of another scope, or the scope an estop retired;
+        - ``("malformed", ())``: the keys are partial or of the wrong type, so the frame is not known stale;
+        - ``("ok", (boot, scope, gen))``, or ``("ok", ())`` for a frame with no identity (an old gate, or no
+          forwarding start) while no boot is fixed."""
+        values = [metadata.get(key, _ABSENT) for key in ("forward_boot", "forward_scope", "forward_gen")]
+        if all(value is _ABSENT for value in values):
+            return ("ok", ()) if self._forward_boot is None else ("stale", ())
+        boot, scope, gen = values
+        if not (
+            isinstance(boot, str) and boot and isinstance(scope, str)
+            and type(gen) is int and 0 <= gen < _INT_END
+        ):
+            return "malformed", ()
+        if self._forward_boot is not None and boot != self._forward_boot:
+            return "stale", ()
+        current = self._release.session if self._identified else None
+        if self._gen_max is not None and (gen < self._gen_max or (gen == self._gen_max and scope != current)):
+            return "stale", ()
+        if scope == self._retired_scope:  # an estop ended it: only a new Enable (a new scope) drives again
+            return "stale", ()
+        return "ok", (boot, scope, gen)
+
+    def _phase_one(self, metadata, identity: tuple, now_ns: int) -> bool:
+        """Take the frame's identity (a new session if its scope is new) and run phase (i) on it. Returns
+        whether the frame may go on to the adoption checks."""
+        if identity:
+            boot, scope, gen = identity
+            if not self._identified or scope != self._release.session:
+                self._new_session(scope, boot)
+            self._forward_boot = boot
+            self._gen_max = gen if self._gen_max is None else max(self._gen_max, gen)
+        elif self._release is None:
+            self._release = ReleaseSession("", "")  # frames without identity: a session no gate can match
+        return self._release.on_frame(metadata, now_ns, lambda index: self._arm_v0(index, now_ns))
+
+    def _new_session(self, scope: str, boot: str) -> None:
+        """Replace the session. A stop still decelerating ends ``dropped`` and that status is kept to be sent
+        once (R5); the old session's counts carry on. The old session's target goes with it (the driver's grant
+        change clears its pending action): until a frame of the new one is adopted nothing follows, and a pending
+        session's arms stay where they were written last.
+
+        v0: as the driver's ``_forget_writes``, the last two writes are forgotten, so neither a latch before the new
+        session's first write nor one right after it takes a v0 from the old session's motion; the time base (the
+        last write's decide and return) stays, so the follow and the law still count time from it."""
+        old = self._release
+        if old is not None:
+            dropped = False
+            for arm in old.arms:
+                if arm.state == STOPPING and arm.stop is not None and arm.stop.end is None:
+                    arm.stop.end = "dropped"
+                    dropped = True
+            if dropped:
+                self._dropped_status = self.robot_status()
+            for name in self._release_counts:
+                self._release_counts[name] += getattr(old, name)
+        self._release = ReleaseSession(scope, boot)
+        self._identified = True
+        self._arm_targets = [None, None]
+        self._adopted = None
+        self._target = None
+        self._last_action_ns = None
+        self._written = self._prev_written = None
+
+    def _retire_session(self) -> None:
+        """An estop ends the session, as the driver's estop drops its grant (the caller ended its stops). Its
+        counts carry on; an identified session's scope is retired, so its later frames are dropped as stale
+        whatever their generation, and only a new scope starts a session again. Without identity the next frame
+        starts a new session (frames captured before the release are dropped by the release floor, as today)."""
+        old = self._release
+        if old is None:
+            return
+        for name in self._release_counts:
+            self._release_counts[name] += getattr(old, name)
+        if self._identified:
+            self._retired_scope = old.session
+        self._release = None
+        self._identified = False
+        self._arm_targets = [None, None]
+        self._adopted = None
+        self._written = self._prev_written = None
+
+    def _arm_v0(self, index: int, now_ns: int) -> np.ndarray:
+        """v0 of arm ``index`` at a latch at ``now_ns`` (§4.3): the last write's step of its five joints over that
+        write's budget; 0 if that write returned more than 40 ms before, or was no commanded step."""
+        last, prev, budget_ns = self._written, self._prev_written, self._last_budget_ns
+        if (
+            last is None or prev is None or budget_ns <= 0 or self._last_write_ns is None
+            or now_ns - self._last_write_ns > _rs.V0_MAX_AGE_NS
+        ):
+            return np.zeros(5)
+        joints = ARM_JOINTS[index]
+        return (last[joints] - prev[joints]) / (budget_ns / 1e9)
+
+    def _hold_release_arms_here(self) -> None:
+        """After a hold of everything at the measured pose (estop, release): a STOPPING arm is HELD there (its stop
+        already ended), a HELD or REFUSED arm holds there from now on, so nothing jumps back."""
+        release = self._release_on()
+        if release is None or self._command is None:
+            return
+        for index, arm in enumerate(release.arms):
+            at = self._command[ARM_JOINTS[index]]
+            if arm.state == STOPPING:
+                arm.hold(at, "dropped", self._last_decide_ns)
+            elif arm.state in (HELD, REFUSED):
+                arm.held = np.array(at, dtype=float)
+
+    def _plan_stops(self, release: ReleaseSession | None, now_ns: int) -> dict[int, tuple]:
+        """§4.3 for each STOPPING arm, once per tick, decided at ``now_ns``: its next five joint commands from the
+        command it holds now, and the law's end or None."""
+        if release is None:
+            return {}
+        stops = {}
+        for index, arm in enumerate(release.arms):
+            if arm.state != STOPPING:
+                continue
+            prev_decide = arm.law.latch_ns if self._last_decide_ns is None else self._last_decide_ns
+            prev_return = arm.law.latch_ns if self._last_write_ns is None else self._last_write_ns
+            stops[index] = arm.law.step(
+                now_ns, prev_decide, prev_return, self._command[ARM_JOINTS[index]], self._arm_targets[index],
+            )
+        return stops
+
+    def _compose(self, command: np.ndarray, release: ReleaseSession, stops: dict, now_ns: int) -> None:
+        """§4.2 step 9: INIT and FOLLOW arms keep the followed target, a STOPPING arm takes the law's step through
+        the guard (the joint limits; an arm it changes holds whole there, R29), a HELD or REFUSED arm its held
+        position. An arm whose stop ended is HELD before the write."""
+        for index, arm in enumerate(release.arms):
+            joints = ARM_JOINTS[index]
+            if arm.state in (INIT, FOLLOW):
+                if self._target is not None:
+                    self._arm_targets[index] = np.asarray(self._target[joints], dtype=float)
+            elif index in stops:
+                planned, end = stops[index]
+                guarded = np.clip(planned, self._bounds[joints, 0], self._bounds[joints, 1])
+                if np.any(np.abs(guarded - planned) > _GUARD_CHANGED_RAD):
+                    end = "limit"
+                command[joints] = guarded
+                if end is not None:
+                    arm.hold(guarded, end, now_ns)
+            else:
+                command[joints] = arm.held
+
+    def _move(self, state: JointSample, now_ns: int, hold_wire: np.ndarray | None = None) -> None:
+        """This tick's one write, decided at ``now_ns``: the follow step and each released arm's command. After the
+        watchdog's hold (``hold_wire``, not yet sent) that hold is the write, with the released arms' commands."""
+        if self._command is None:
+            self._hold_position(state, decide_ns=now_ns)
+            return
+        if self._estopped:
+            return
+        release = self._release_on()
+        stops = self._plan_stops(release, now_ns)
+        if self._target is None and hold_wire is None and not self._release_held_joints():
+            return
+        command = self._command.copy()
+        if self._target is not None:
+            goal = np.clip(self._target, self._bounds[:, 0], self._bounds[:, 1])  # never past a joint limit
+            limit = MAX_RATE_RAD_S * self._budget_ns(now_ns) / 1e9  # dt = 0: no step
+            command[LEG_COUNT:] += np.clip(goal[LEG_COUNT:] - command[LEG_COUNT:], -limit, limit)
+        if release is not None:
+            self._compose(command, release, stops, now_ns)
+        self._command = command
+        if hold_wire is not None:  # no target after a hold: only the released arms differ from it
+            wire = hold_wire.copy()
+            wire[:BODY_COUNT] = command[:BODY_COUNT]
+            self._send(wire, now_ns, step=False)
+            return
         fingers = np.repeat(self._open - self._stroke * self._command[BODY_COUNT:], 2)
         # The drive retains its commanded closure even when contact blocks the fingers.
-        self._send(np.concatenate((self._command[:BODY_COUNT], fingers)))
+        self._send(np.concatenate((self._command[:BODY_COUNT], fingers)), now_ns)
+
+    def _hold_stopping_arms(self, end: str, now_ns: int) -> None:
+        """No joint sample: every STOPPING arm holds its last command at once (§4.3 rule 7), and while an arm holds
+        its own command the last command is written again, decided now (the driver's ``hold_during_dropout``)."""
+        release = self._release_on()
+        if release is None or self._command is None or self._estopped:
+            return
+        for index, arm in enumerate(release.arms):
+            if arm.state == STOPPING:
+                arm.hold(self._command[ARM_JOINTS[index]], end, now_ns)
+        if self._release_held_joints():
+            fingers = np.repeat(self._open - self._stroke * self._command[BODY_COUNT:], 2)
+            self._send(np.concatenate((self._command[:BODY_COUNT], fingers)), now_ns)
 
     def _publish(self, outputs, port, value, read_ns, sample_ns, **extra) -> None:
         if sample_ns <= self._seen.get(port, -1):
             return
         self._seen[port] = sample_ns
-        capture_ns = sample_ns - self._utc_offset if self._producer_wall_time else read_ns
+        offset = self._utc_offset()  # read for each frame, as the stops' offset is for each status (M7)
+        capture_ns = sample_ns - offset if self._producer_wall_time else read_ns
         outputs[port] = StreamSample(value, {
             "source_id": self.source_id,
             "capture_monotonic_ns": capture_ns,
-            "capture_utc_ns": capture_ns + self._utc_offset,
+            "capture_utc_ns": capture_ns + offset,
             **extra,
         })
 
@@ -269,11 +658,20 @@ class G1IsaacBridge:
         fault = self.transport.fault_reason()
         if fault:
             raise ConnectionError(fault)
-        if self._last_action_ns is not None and self._clock() - self._last_action_ns > WATCHDOG_NS:
-            self._hold()
+        now = self._clock()  # T_d: every step of this tick is decided now
         state = self.transport.latest_sample()
+        hold_wire = None
+        if self._last_action_ns is not None and now - self._last_action_ns > WATCHDOG_NS:
+            # Written below as this tick's one write, with this tick's stop steps.
+            hold_wire = self._hold(decide_ns=now, sample=state, send=False)
+        adopted, self._adopted = self._adopted, None
+        release = self._release_on()
+        if release is not None and adopted is not None:
+            release.on_adopted(*adopted)  # phase (ii), §4.2 step 8
         if state is not None:
-            self._move(state)
+            self._move(state, now, hold_wire)
+        else:
+            self._hold_stopping_arms("dropout", now)
         self.transport.step_if_sync(dt_s)
 
         outputs = {}
@@ -378,6 +776,19 @@ class G1FakeSim(G1IsaacBridge):
         )
 
 
+def _without_clock_offset(view: dict) -> dict:
+    """``view`` without the stops' ``mono_to_utc_ns``, which moves with every reading of the two clocks (the
+    driver's rnc1.py ``_without_clock_offset``)."""
+    arms = view.get("arms")
+    if not arms:
+        return view
+    return {**view, "arms": [
+        {**arm, "stop": None if arm["stop"] is None else {
+            k: v for k, v in arm["stop"].items() if k != "mono_to_utc_ns"
+        }} for arm in arms
+    ]}
+
+
 def _payload_json_field(pa, value, key, default=None):
     """Read `key` from a JSON payload carried as a string or uint8 Arrow array."""
     try:
@@ -391,12 +802,21 @@ def _payload_json_field(pa, value, key, default=None):
     return field if isinstance(field, str) and field else default
 
 
+def _send_dropped(bridge, send_status) -> bool:
+    """Send, once and forced, the status of a session that ended while an arm was stopping (R5)."""
+    dropped = bridge.take_dropped_status()
+    if dropped is not None:
+        send_status(dropped, True)
+    return dropped is not None
+
+
 def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output):
     """Apply one dora INPUT event to `bridge`, publishing status and sensor outputs."""
     if port == "estop":
         bridge.estop(
             _payload_json_field(pa, value, "reason", "estop"), _payload_json_field(pa, value, "id"),
         )
+        _send_dropped(bridge, send_status)
         send_status(bridge.robot_status(), True)
     elif port == "release":
         release_id = _payload_json_field(pa, value, "id")
@@ -410,8 +830,16 @@ def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output)
             bridge.xr_gesture(value.to_numpy(zero_copy_only=False).tobytes())
         elif len(value) == 1:
             bridge.xr_gesture(value[0].as_py())
+        if _send_dropped(bridge, send_status):  # the gesture's estop dropped a stop
+            send_status(bridge.robot_status(), True)
     elif port == "action_joint":
+        # A frame that changed the release session or an arm (a latch on receipt) is published at once (§4.2);
+        # a stop its new session dropped goes out first (R5).
+        before = bridge.release_key()
         bridge.action_joint(value, metadata)
+        dropped = _send_dropped(bridge, send_status)
+        if dropped or bridge.release_key() != before:
+            send_status(bridge.robot_status(), True)
     elif port == "tick":
         try:
             outputs = bridge.tick()
@@ -481,7 +909,9 @@ def main(argv=None):
     def send_status(status, force=False):
         nonlocal last_status, last_status_ns
         now = time.monotonic_ns()
-        key = {k: v for k, v in status.items() if k != "ts_ns"}
+        # The release counters ride along with the next status; they never force one. Nor does the stops'
+        # clock offset, read for each status (M7): like the driver's rnc1.py, the key leaves it out (R77).
+        key = _without_clock_offset({k: v for k, v in status.items() if k not in ("ts_ns", "limits")})
         if force or key != last_status or now - last_status_ns >= STATUS_PERIOD_NS:
             node.send_output("robot_status", pa.array([json.dumps(status)]))
             last_status, last_status_ns = key, now

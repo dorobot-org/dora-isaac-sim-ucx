@@ -384,7 +384,9 @@ class G1IsaacBridge:
                 self._hold()
             return False
 
-        self._target = np.clip(joint, self._bounds[:, 0], self._bounds[:, 1])
+        # Kept unclipped, as the driver keeps its adopted target: the joint limits are the write's guard, so a
+        # stopping step past a limit is cut there and holds the arm (``limit``, R29).
+        self._target = joint
         self._last_action_ns = stamp
         release = self._release_on()
         if release is not None:  # phase (ii) uses these at the tick, not the metadata (R1)
@@ -440,6 +442,8 @@ class G1IsaacBridge:
             and type(gen) is int and 0 <= gen < _INT_END
         ):
             self._release_counts["malformed"] += 1
+            if self._release is not None and self._release.mode == "pending":
+                self._release.reason = "malformed"  # §4.1: the reason records the latest drop
             return None
         if self._forward_boot is not None and boot != self._forward_boot:
             self._release_counts["stale"] += 1
@@ -466,8 +470,14 @@ class G1IsaacBridge:
 
     def _new_session(self, scope: str, boot: str) -> None:
         """Replace the session. A stop still decelerating ends ``dropped`` and that status is kept to be sent
-        once (R5); the old session's counts carry on; no later latch takes its v0 from the old session's
-        motion."""
+        once (R5); the old session's counts carry on. The old session's target goes with it (the driver's grant
+        change clears its pending action): until a frame of the new one is adopted nothing follows, and a pending
+        session's arms stay where they were written last.
+
+        v0: the write before the change is no step base, so a latch before the next write has v0 = 0. Unlike the
+        driver's ``_forget_writes``, which also forgets the last write so that the first write after it is no step
+        either, here the first write of the new session already gives a real v0 (from the old session's last
+        command): a one-write difference."""
         old = self._release
         if old is not None:
             dropped = False
@@ -483,6 +493,8 @@ class G1IsaacBridge:
         self._identified = True
         self._arm_targets = [None, None]
         self._adopted = None
+        self._target = None
+        self._last_action_ns = None
         self._prev_written = None
 
     def _arm_v0(self, index: int, now_ns: int) -> np.ndarray:
@@ -560,8 +572,9 @@ class G1IsaacBridge:
             return
         command = self._command.copy()
         if self._target is not None:
+            goal = np.clip(self._target, self._bounds[:, 0], self._bounds[:, 1])  # never past a joint limit
             limit = MAX_RATE_RAD_S * self._budget_ns(now_ns) / 1e9  # dt = 0: no step
-            command[LEG_COUNT:] += np.clip(self._target[LEG_COUNT:] - command[LEG_COUNT:], -limit, limit)
+            command[LEG_COUNT:] += np.clip(goal[LEG_COUNT:] - command[LEG_COUNT:], -limit, limit)
         if release is not None:
             self._compose(command, release, stops, now_ns)
         self._command = command
@@ -575,13 +588,17 @@ class G1IsaacBridge:
         self._send(np.concatenate((self._command[:BODY_COUNT], fingers)), now_ns)
 
     def _hold_stopping_arms(self, end: str, now_ns: int) -> None:
-        """No joint sample: every STOPPING arm holds its last command at once (§4.3 rule 7)."""
+        """No joint sample: every STOPPING arm holds its last command at once (§4.3 rule 7), and while an arm holds
+        its own command the last command is written again, decided now (the driver's ``hold_during_dropout``)."""
         release = self._release_on()
-        if release is None or self._command is None:
+        if release is None or self._command is None or self._estopped:
             return
         for index, arm in enumerate(release.arms):
             if arm.state == STOPPING:
                 arm.hold(self._command[ARM_JOINTS[index]], end, now_ns)
+        if self._release_held_joints():
+            fingers = np.repeat(self._open - self._stroke * self._command[BODY_COUNT:], 2)
+            self._send(np.concatenate((self._command[:BODY_COUNT], fingers)), now_ns)
 
     def _publish(self, outputs, port, value, read_ns, sample_ns, **extra) -> None:
         if sample_ns <= self._seen.get(port, -1):

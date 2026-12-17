@@ -932,7 +932,7 @@ def check_writes(rig, latch, *, arm=LEFT, stop=None):
     poses = [pre[-1].pose[arm], *[w.pose[arm] for w in post]]
     zero = [w for w, a, b in zip(post, poses, poses[1:]) if w.decide_ns >= held_ns and np.abs(b - a).max() <= EPS]
     assert stop["first_zero_return_ns"] == (zero[0].return_ns if zero else None)
-    assert any(w.decide_ns == held_ns for w in post) or stop["end"] == "dropout"
+    assert any(w.decide_ns == held_ns for w in post)
     return v0, moving
 
 
@@ -990,8 +990,8 @@ def _case_target():
 
 
 def _case_joint_limit():
-    """0.04 rad short of the wrist's limit, its target beyond: the target is clipped to the limit on receipt, so
-    the arm stops on it there (the bridge's guard, the same clip, never has to cut a step)."""
+    """0.04 rad short of the wrist's limit, its target beyond: the law's step crosses the limit, the guard cuts it
+    and the arm holds whole there (R29), as on the driver."""
     rig = engaged(Rig())
     limit = MAP["limits_rad"][17][1]
     while here(rig)[17] < limit - 0.12 - 1e-9:
@@ -1000,7 +1000,7 @@ def _case_joint_limit():
         target[17] = limit - 0.12
         frame(rig, target)
         rig.tick()
-    return drive(rig, [0, 0, 0, 0, 4], 1), "target"
+    return drive(rig, [0, 0, 0, 0, 4], 1), "limit"
 
 
 CASES = {
@@ -1115,7 +1115,42 @@ def test_release_stop_edges_match_driver_law():
     rig.tick(TICK_MS)
     stop = arms(rig)[0]["stop"]
     assert (states(rig)[0], stop["end"], stop["held_ns"]) == ("held", "dropout", rig.clock.ns)
-    assert len(rig.log) == index  # nothing was written
+    # the last command again, written at HELD (the driver's hold_during_dropout): the stop's first zero write
+    assert len(rig.log) == index + 1
+    np.testing.assert_array_equal(rig.log[-1].pose, rig.log[-2].pose)
+    assert rig.log[-1].decide_ns == stop["held_ns"] and stop["first_zero_return_ns"] == rig.log[-1].return_ns
+
+
+def test_a_joint_past_its_limit_holds_the_whole_arm():
+    """Two joints lead at 4 rad/s; the wrist 0.03 rad short of its limit with its target beyond it. The followed
+    target is kept unclipped (the clip is the write's guard), so the first stopping step that crosses the limit
+    is cut there and the whole arm holds (``limit``, R29): the shoulder does not decelerate on alone."""
+    rig = engaged(Rig())
+    limit = MAP["limits_rad"][17][1]
+    while here(rig)[17] < limit - 0.03 - 1e-9:
+        rig.advance(TICK_MS)
+        target = here(rig)
+        target[17] = limit - 0.03
+        frame(rig, target)
+        rig.tick()
+    rig.advance(TICK_MS)
+    target = here(rig)
+    target[13] += 1.0
+    target[17] += 1.0
+    frame(rig, target)
+    rig.tick()
+    assert here(rig)[17] == pytest.approx(limit)  # following never passes the limit
+    latch = release(rig)
+    released_ticks(rig, 10)
+    stop = arms(rig)[0]["stop"]
+    post = rig.log[rig.latched_at:]
+    assert (states(rig)[0], stop["end"], stop["held_ns"]) == ("held", "limit", post[0].decide_ns)
+    assert all(w.pose[17] <= limit for w in rig.log)
+    for write in post:
+        np.testing.assert_array_equal(write.pose[LEFT], post[0].pose[LEFT])
+    # one stopping step at most (b = 20 ms, s = 0.8): the shoulder does not go on alone
+    assert post[0].pose[13] - rig.log[rig.latched_at - 1].pose[13] == pytest.approx(0.8 * 4.0 * 0.020, abs=EPS)
+    check_writes(rig, latch)
 
 
 def test_slow_write_100ms_after_decide():
@@ -1340,7 +1375,60 @@ def test_b_to_new_c_starts_new_session(keys, mode, reason):
         assert states(rig) == ["follow", "follow"]
 
 
+def _refused_then_new_pending_scope():
+    """Scope B is `on` and its left arm REFUSED a press 0.5 rad away (B's last target). Then scope C's first frame
+    (generation 6) carries only ``clutch``: a new session, pending, and its frame dropped. Returns the rig, the held
+    position, B's refused target and the index of the first write after C's frame."""
+    rig, held = held_rig()
+    rig.advance(TICK_MS)
+    refused = here(rig)
+    refused[LEFT] += 0.5
+    assert frame(rig, refused, clutch=(1, 1), seq=(1, 0))
+    rig.tick()
+    assert states(rig)[0] == "refused"
+    index = len(rig.log)
+    rig.advance(5)
+    assert not frame(rig, clutch=(0, 0), seq=ABSENT, gen=6, scope="C")
+    status = rig.status
+    assert (status["release_mode"], status["release_mode_reason"]) == ("pending", "partial_clutch_keys")
+    assert status["release_session"]["scope"] == "C" and states(rig) == ["init", "init"]
+    for _ in range(6):
+        rig.tick(TICK_MS)
+        # on every tick, written or not: zero drift from the held position (the drive holds the last command)
+        np.testing.assert_array_equal(rig.sim.transport.command[LEFT], held)
+        for write in rig.log[index:]:
+            np.testing.assert_array_equal(write.pose[LEFT], held)
+    return rig, held, refused, index
+
+
+def test_new_session_never_follows_the_old_target():
+    """§4.1/§5: a dropped frame leaves the arm where it was written last; a pending session does not move, least
+    of all toward the previous session's target (the driver's grant change clears its pending action)."""
+    rig, held, _, index = _refused_then_new_pending_scope()  # (a): checked on every tick in there
+    assert rig.status["state"] == "HOLDING"
+    # (b) the first valid frame of C decides `on` and its target is followed: the bridge did not just freeze
+    target = here(rig)
+    target[LEFT] = held + np.array([0.2, -0.1, 0.05, 0.15, -0.2])
+    target[RIGHT] += 0.1
+    rig.advance(TICK_MS)
+    assert frame(rig, target, gen=6, scope="C")
+    assert (rig.status["release_mode"], states(rig)) == ("on", ["init", "init"])
+    first = len(rig.log)
+    for _ in range(4):
+        rig.tick()
+        rig.advance(TICK_MS)
+        assert frame(rig, target, gen=6, scope="C")
+    rig.tick()
+    assert states(rig) == ["follow", "follow"]
+    steps = [w.pose[LEFT] for w in rig.log[first - 1:]]
+    assert np.abs(steps[1] - steps[0]).max() == pytest.approx(0.08)  # it moves at once, at the full rate
+    np.testing.assert_allclose(rig.log[-1].pose[ARMS], target[ARMS], atol=EPS)  # and reaches C's target
+
+
 def test_old_target_never_written():
+    rig, held, refused, index = _refused_then_new_pending_scope()
+    for write in rig.log[index:]:
+        assert np.all(np.abs(write.pose[LEFT] - refused[LEFT]) > 0.4), write  # B's refused target never approached
     for gen_a in (3, 5):
         rig, _, old, index = _late_scope_a(gen_a)
         rig.advance(TICK_MS)
@@ -1389,6 +1477,20 @@ def test_malformed_identity_is_dropped():
         assert not frame(rig, clutch=(0, 0), seq=(1, 1), **keys)
     assert status_counts(rig)["malformed"] == malformed + 6
     assert states(rig) == ["follow", "follow"]
+
+
+@pytest.mark.parametrize("keys", [{"gen": "6"}, {"boot": 7}, {"scope": ABSENT}], ids=["gen", "boot", "scope"])
+def test_malformed_identity_while_pending_is_the_reason(keys):
+    """§4.1: while pending, ``release_mode_reason`` records the latest drop, a malformed gate key included."""
+    rig = Rig()
+    rig.advance(TICK_MS)
+    assert not frame(rig, seq=ABSENT)
+    assert rig.status["release_mode_reason"] == "partial_clutch_keys"
+    rig.advance(TICK_MS)
+    assert not frame(rig, **keys)
+    status = rig.status
+    assert (status["release_mode"], status["release_mode_reason"]) == ("pending", "malformed")
+    assert status["limits"]["release_malformed"] == 2
 
 
 # -- status

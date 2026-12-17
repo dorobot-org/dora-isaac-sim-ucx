@@ -127,7 +127,7 @@ without a headset, use the headless bridge tests. The bridge holds the measured
 arm pose on invalid or expired input and keeps drive pressure on an obstructed
 gripper. The XR `BOTH_PALMS_STOP` gesture latches the brake in the bridge and
 in `robot_gate`. Clear it with a `rearm` on the gate's WebSocket (Studio's reset).
-After an estop, stop on Grip release stays unsupported (the gate never reports it `on`)
+After an estop, stop on Grip release stays off (the gate reports `release_stop` null)
 until a new Enable (`robot.teleop.enable`): the estop retires the session's scope, and only a new scope
 starts a release session again. Use `dora stop g1-shelf` to stop the flow after recording.
 

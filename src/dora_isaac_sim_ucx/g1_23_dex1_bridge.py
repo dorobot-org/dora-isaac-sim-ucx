@@ -909,8 +909,9 @@ def main(argv=None):
     def send_status(status, force=False):
         nonlocal last_status, last_status_ns
         now = time.monotonic_ns()
-        # The release counters ride along with the next status; they never force one.
-        key = {k: v for k, v in status.items() if k not in ("ts_ns", "limits")}
+        # The release counters ride along with the next status; they never force one. Nor does the stops'
+        # clock offset, read for each status (M7): like the driver's rnc1.py, the key leaves it out (R77).
+        key = _without_clock_offset({k: v for k, v in status.items() if k not in ("ts_ns", "limits")})
         if force or key != last_status or now - last_status_ns >= STATUS_PERIOD_NS:
             node.send_output("robot_status", pa.array([json.dumps(status)]))
             last_status, last_status_ns = key, now

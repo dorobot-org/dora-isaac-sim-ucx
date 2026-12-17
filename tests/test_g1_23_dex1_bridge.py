@@ -1873,3 +1873,29 @@ def test_a_moving_utc_offset_alone_never_forces_a_status():
     clock.advance(1)
     _feed_action(bridge, released, statuses, clock, target)  # nothing of the release fields changed
     assert len(statuses) == sent
+
+
+def test_a_stop_does_not_raise_the_status_rate(monkeypatch):
+    """R77 (N1): ``main()`` sends a status on a tick only when its key changed or the 200 ms period is due. With
+    a HELD stop and nothing else changing, the stop's ``mono_to_utc_ns``, which moves with every reading of the
+    two clocks (M7), must not change that key: consecutive ticks send no status, as the driver's rnc1.py does."""
+    rig, _ = held_rig()
+    rig.sim._utc_ns = time.time_ns  # the real wall clock against the rig's monotonic one: the offset moves
+    sent = []
+
+    class Node:
+        def __iter__(self):
+            for _ in range(5):  # 5 ticks, 20 ms apart: about 0.1 ms of real time, far within the period
+                rig.advance(20)
+                yield {"type": "INPUT", "id": "tick", "value": pa.array([0]), "metadata": {}}
+
+        def send_output(self, output, value, metadata=None):
+            if output == "robot_status":
+                sent.append(json.loads(value[0].as_py()))
+
+    monkeypatch.setitem(sys.modules, "dora", type(sys)("dora"))
+    sys.modules["dora"].Node = Node
+    monkeypatch.setattr(g1_bridge, "G1FakeSim", lambda **_: rig.sim)
+    g1_bridge.main(["--backend", "fake"])
+    assert all(status["arms"][0]["stop"] is not None for status in sent)
+    assert len(sent) == 1, [status["arms"][0]["stop"]["mono_to_utc_ns"] for status in sent]

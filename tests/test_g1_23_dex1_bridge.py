@@ -1755,3 +1755,76 @@ def test_a_stop_dropped_by_a_new_session_is_sent_once_before_it():
     assert dropped["arms"][0]["stop"]["end"] == "dropped" and dropped["arms"][0]["stop"]["held_ns"] is None
     assert current["release_session"]["scope"] == "C" and [a["state"] for a in current["arms"]] == ["init"] * 2
     assert current["limits"]["release_stops"] == dropped["limits"]["release_stops"] == 1
+
+
+# R61: a frame whose identity is already known stale is dropped before its content is judged, so a malformed one
+# can never hold (freeze) the current session's arms; a malformed identity is not "known stale".
+
+_KNOWN_STALE = {
+    "older_gen_other_scope": {"forward_gen": 4, "forward_scope": "A"},
+    "same_gen_other_scope": {"forward_scope": "A"},
+    "foreign_boot": {"forward_boot": "boot-2", "forward_gen": 9, "forward_scope": "Z"},
+    "no_identity": {"forward_boot": ABSENT, "forward_gen": ABSENT, "forward_scope": ABSENT},
+}
+_BAD_CONTENT = {
+    "tracking_bogus": {"tracking_state": "bogus"},
+    "empty_source": {"source_id": ""},
+    "utc_not_int": {"capture_utc_ns": "now"},
+}
+
+
+@pytest.mark.parametrize("bad", _BAD_CONTENT.values(), ids=_BAD_CONTENT.keys())
+@pytest.mark.parametrize("stale", _KNOWN_STALE.values(), ids=_KNOWN_STALE.keys())
+def test_known_stale_frame_with_bad_content_never_holds(stale, bad):
+    """dorobot-review #437: B follows (j17 moving), its measurement lagging 0.03 rad behind the command; 1 ms
+    later a frame of an identity already known stale arrives with bad content. It is counted stale and dropped:
+    no write, no motion, still RUNNING."""
+    rig = drive(engaged(Rig()), [0, 0, 0, 0, 4], 3)
+    last = rig.log[-1].pose.copy()
+    writes = len(rig.log)
+    rig.sim.transport.position[17] -= 0.03
+    stale_count = status_counts(rig)["stale"]
+    before = rig.status
+    rig.advance(1)
+    assert not _invalid_frame(rig, here(rig), {**stale, **bad})
+    status = rig.status
+    assert len(rig.log) == writes and status["state"] == "RUNNING"
+    assert status_counts(rig)["stale"] == stale_count + 1
+    assert (status["release_session"], status["arms"]) == (before["release_session"], before["arms"])
+    rig.advance(TICK_MS - 1)
+    rig.tick()  # and B goes on following from its command, not from the lagging measurement
+    assert rig.log[-1].pose[17] - last[17] == pytest.approx(0.08)
+
+
+def test_stale_identity_or_no_session_with_bad_content():
+    """The two counterexamples together. (1) A retired scope's frame with bad content, while a new scope
+    follows: dropped as stale, no hold. (2) No session yet, an invalid first frame of some boot: nothing is
+    committed, and the legal first frame then starts its session. (3) A malformed identity is not known stale:
+    with bad content it gets the invalid frame's handling (the followers freeze), and commits nothing either."""
+    rig = engaged(Rig())
+    rig.sim.estop()
+    rig.advance(TICK_MS)
+    rig.sim.release("r1")
+    for _ in range(3):
+        rig.advance(TICK_MS)
+        assert frame(rig, gen=6, scope="C")
+        rig.tick()
+    writes, stale = len(rig.log), status_counts(rig)["stale"]
+    rig.advance(1)
+    assert not _invalid_frame(rig, here(rig), {"tracking_state": "bogus"})  # scope B, retired by the estop
+    assert (len(rig.log), rig.status["state"], status_counts(rig)["stale"]) == (writes, "RUNNING", stale + 1)
+    # (2)
+    fresh = Rig()
+    fresh.advance(TICK_MS)
+    assert not _invalid_frame(fresh, here(fresh), {"tracking_state": "bogus", "forward_boot": "badboot"})
+    status = fresh.status
+    assert (status["release_mode"], status["release_session"], set(status["limits"].values())) == (None, None, {0})
+    fresh.advance(TICK_MS)
+    assert frame(fresh) and fresh.status["release_session"] == {"boot": BOOT, "scope": "B", "gen": 5}
+    assert status_counts(fresh)["stale"] == 0
+    # (3)
+    rig.advance(TICK_MS)
+    session = rig.status["release_session"]
+    assert not _invalid_frame(rig, here(rig), {"tracking_state": "bogus", "forward_gen": "4"})
+    assert rig.status["state"] == "HOLDING" and rig.status["release_session"] == session
+    assert status_counts(rig)["stale"] == stale + 1

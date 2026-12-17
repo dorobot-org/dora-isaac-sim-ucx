@@ -354,21 +354,33 @@ class G1IsaacBridge:
     def action_joint(self, value, metadata) -> bool:
         """Accept a fresh OK tracking frame. Freeze on invalid or lost tracking.
 
-        Before that, the release session's rules: a frame of another boot, an older generation or another scope
-        of the same generation is dropped before it touches anything; every other well-formed frame goes through
-        phase (i), which may only stop an arm, and may be dropped there too."""
+        In this order: a frame whose identity is known stale (another boot, an older generation, another scope of
+        the same generation, a retired scope) is dropped first, whatever its content, and touches nothing; then an
+        invalid frame (the driver's ``_action_valid``) freezes the followers and commits nothing; then a frame
+        with a malformed identity is dropped; every other frame goes through phase (i), which may only stop an
+        arm and may drop it too, before today's adoption checks."""
         if self._estopped:
             return False
         stamp = metadata.get("capture_monotonic_ns")
         now = self._clock()
+        kind, identity = self._classify_identity(metadata)
+        if kind == "stale":
+            # Known stale by its identity alone (R61): dropped before its content is judged, so even a malformed
+            # one never holds the current session's arms. No write, no state change.
+            self._release_counts["stale"] += 1
+            return False
         if not self._well_formed(value, metadata):
             # Never adopted, and it fixes no boot, starts no session and latches nothing; the followers freeze,
             # as on any invalid frame today.
             if self._target is not None:
                 self._hold()
             return False
-        identity = self._frame_identity(metadata)
-        if identity is None or not self._phase_one(metadata, identity, now):
+        if kind == "malformed":
+            self._release_counts["malformed"] += 1
+            if self._release is not None and self._release.mode == "pending":
+                self._release.reason = "malformed"  # §4.1: the reason records the latest drop
+            return False
+        if not self._phase_one(metadata, identity, now):
             return False
         if not 0 <= now - stamp <= WATCHDOG_NS:
             if self._target is not None:
@@ -431,37 +443,31 @@ class G1IsaacBridge:
             and joint.shape == (len(JOINT_NAMES_25),) and bool(np.isfinite(joint).all())
         )
 
-    def _frame_identity(self, metadata) -> tuple | None:
-        """The frame's ``(boot, scope, gen)``, ``()`` if it carries none (an old gate, or no forwarding start), or
-        None if it is dropped here, before it touches anything (P3): a malformed identity counts as malformed;
-        another boot (no identity, once a boot is fixed), an older generation, or the same generation of another
-        scope count as stale."""
+    def _classify_identity(self, metadata) -> tuple[str, tuple]:
+        """The frame's identity from its gate keys alone, read defensively and without side effects (P3, R61):
+
+        - ``("stale", ())``: known stale. Another boot (or no identity once a boot is fixed), an older generation,
+          the same generation of another scope, or the scope an estop retired;
+        - ``("malformed", ())``: the keys are partial or of the wrong type, so the frame is not known stale;
+        - ``("ok", (boot, scope, gen))``, or ``("ok", ())`` for a frame with no identity (an old gate, or no
+          forwarding start) while no boot is fixed."""
         values = [metadata.get(key, _ABSENT) for key in ("forward_boot", "forward_scope", "forward_gen")]
         if all(value is _ABSENT for value in values):
-            if self._forward_boot is None:
-                return ()
-            self._release_counts["stale"] += 1
-            return None
+            return ("ok", ()) if self._forward_boot is None else ("stale", ())
         boot, scope, gen = values
         if not (
             isinstance(boot, str) and boot and isinstance(scope, str)
             and type(gen) is int and 0 <= gen < _INT_END
         ):
-            self._release_counts["malformed"] += 1
-            if self._release is not None and self._release.mode == "pending":
-                self._release.reason = "malformed"  # §4.1: the reason records the latest drop
-            return None
+            return "malformed", ()
         if self._forward_boot is not None and boot != self._forward_boot:
-            self._release_counts["stale"] += 1
-            return None
+            return "stale", ()
         current = self._release.session if self._identified else None
         if self._gen_max is not None and (gen < self._gen_max or (gen == self._gen_max and scope != current)):
-            self._release_counts["stale"] += 1
-            return None
+            return "stale", ()
         if scope == self._retired_scope:  # an estop ended it: only a new Enable (a new scope) drives again
-            self._release_counts["stale"] += 1
-            return None
-        return boot, scope, gen
+            return "stale", ()
+        return "ok", (boot, scope, gen)
 
     def _phase_one(self, metadata, identity: tuple, now_ns: int) -> bool:
         """Take the frame's identity (a new session if its scope is new) and run phase (i) on it. Returns

@@ -110,7 +110,6 @@ class G1IsaacBridge:
         self.transport = transport
         self.source_id = source_id
         self._clock = mono_ns
-        self._utc_offset = utc_ns() - mono_ns()
         self._producer_wall_time = producer_wall_time
         self._wire_names = tuple(self.config["ucx_joint_names"])
         self._physx_dof_names = tuple(physx_dof_names) if physx_dof_names is not None else self._wire_names
@@ -324,12 +323,23 @@ class G1IsaacBridge:
             ),
         }
 
+    def _utc_offset(self) -> int:
+        """UTC minus monotonic, read now: for each status and each frame, as the driver's rnc1.py reads
+        ``mono_to_utc_ns`` for each status (final review M7), so a slewed wall clock moves both alike."""
+        return self._utc_ns() - self._clock()
+
+    def release_key(self) -> str:
+        """What of the release fields forces a status: everything but the stops' clock offset, which moves with
+        every reading of the two clocks (the driver's ``_release_key``)."""
+        return json.dumps(_without_clock_offset(self.release_fields()), sort_keys=True)
+
     def _arms_view(self, release: ReleaseSession) -> list[dict]:
+        mono_to_utc_ns = self._utc_offset()
         return [
             {
                 "state": arm.state, "gen": arm.key[0], "release_seq": arm.key[1],
                 "held": None if arm.held is None else [float(value) for value in arm.held],
-                "stop": None if arm.stop is None else arm.stop.as_status(self._utc_offset),
+                "stop": None if arm.stop is None else arm.stop.as_status(mono_to_utc_ns),
             }
             for arm in release.arms
         ]
@@ -635,11 +645,12 @@ class G1IsaacBridge:
         if sample_ns <= self._seen.get(port, -1):
             return
         self._seen[port] = sample_ns
-        capture_ns = sample_ns - self._utc_offset if self._producer_wall_time else read_ns
+        offset = self._utc_offset()  # read for each frame, as the stops' offset is for each status (M7)
+        capture_ns = sample_ns - offset if self._producer_wall_time else read_ns
         outputs[port] = StreamSample(value, {
             "source_id": self.source_id,
             "capture_monotonic_ns": capture_ns,
-            "capture_utc_ns": capture_ns + self._utc_offset,
+            "capture_utc_ns": capture_ns + offset,
             **extra,
         })
 
@@ -765,6 +776,19 @@ class G1FakeSim(G1IsaacBridge):
         )
 
 
+def _without_clock_offset(view: dict) -> dict:
+    """``view`` without the stops' ``mono_to_utc_ns``, which moves with every reading of the two clocks (the
+    driver's rnc1.py ``_without_clock_offset``)."""
+    arms = view.get("arms")
+    if not arms:
+        return view
+    return {**view, "arms": [
+        {**arm, "stop": None if arm["stop"] is None else {
+            k: v for k, v in arm["stop"].items() if k != "mono_to_utc_ns"
+        }} for arm in arms
+    ]}
+
+
 def _payload_json_field(pa, value, key, default=None):
     """Read `key` from a JSON payload carried as a string or uint8 Arrow array."""
     try:
@@ -811,10 +835,10 @@ def handle_input(bridge, port, value, metadata, *, pa, send_status, send_output)
     elif port == "action_joint":
         # A frame that changed the release session or an arm (a latch on receipt) is published at once (§4.2);
         # a stop its new session dropped goes out first (R5).
-        before = json.dumps(bridge.release_fields(), sort_keys=True)
+        before = bridge.release_key()
         bridge.action_joint(value, metadata)
         dropped = _send_dropped(bridge, send_status)
-        if dropped or json.dumps(bridge.release_fields(), sort_keys=True) != before:
+        if dropped or bridge.release_key() != before:
             send_status(bridge.robot_status(), True)
     elif port == "tick":
         try:

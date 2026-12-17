@@ -1828,3 +1828,48 @@ def test_stale_identity_or_no_session_with_bad_content():
     assert not _invalid_frame(rig, here(rig), {"tracking_state": "bogus", "forward_gen": "4"})
     assert rig.status["state"] == "HOLDING" and rig.status["release_session"] == session
     assert status_counts(rig)["stale"] == stale + 1
+
+
+# Final review M7: the bridge reads the UTC offset for each status and each frame, as the driver's rnc1.py does
+# (``mono_to_utc_ns = utc() - clock()`` per status; ``capture_utc_ns`` read at capture), so a slewed clock moves
+# the stops and the frames alike instead of drifting against the recorder's offset.
+
+
+def test_the_utc_offset_is_read_for_each_status_and_frame():
+    rig, _ = held_rig()
+    offset = [1_700_000_000_000_000_000]
+    rig.sim._utc_ns = lambda: rig.clock.ns + offset[0]
+    for slew in (0, 15 * MS, -40 * MS):  # NTP slews the wall clock between two statuses
+        offset[0] += slew
+        (stop, *_) = [arm["stop"] for arm in arms(rig) if arm["stop"] is not None]
+        assert stop["mono_to_utc_ns"] == offset[0]
+        rig.advance(20)
+        joint = rig.sim.tick()["joint_state"].metadata
+        assert joint["capture_utc_ns"] - joint["capture_monotonic_ns"] == offset[0]
+
+
+def test_a_moving_utc_offset_alone_never_forces_a_status():
+    """Two readings of the two clocks never give the same offset; like the driver's ``_release_key``, the frame
+    rule ignores the stops' ``mono_to_utc_ns`` when it asks whether the release fields changed."""
+    clock, reads = Clock(), [0]
+
+    def utc():
+        reads[0] += 1  # every reading of the wall clock moves the offset by 1 ns
+        return clock() + 1_700_000_000_000_000_000 + reads[0]
+
+    bridge, statuses = g1_bridge.G1FakeSim(mono_ns=clock, utc_ns=utc), []
+    bridge.tick()
+    target = np.zeros(25, dtype=np.float32)
+    for _ in range(3):
+        clock.advance()
+        target[17] += 0.08
+        _feed_action(bridge, {}, statuses, clock, target)
+        bridge.tick()
+    clock.advance(7)
+    released = {"clutch": [0, 1], "release_seq": [1, 0]}
+    _feed_action(bridge, released, statuses, clock, target)
+    assert statuses[-1][0]["arms"][0]["stop"] is not None
+    sent = len(statuses)
+    clock.advance(1)
+    _feed_action(bridge, released, statuses, clock, target)  # nothing of the release fields changed
+    assert len(statuses) == sent
